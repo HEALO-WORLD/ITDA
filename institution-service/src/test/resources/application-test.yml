@@ -6,8 +6,11 @@ spring:
     url: jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/institution_test_db
   jpa:
     hibernate:
-      ddl-auto: create-drop
+      ddl-auto: validate   # 스키마는 Flyway가 만들고, Hibernate는 엔티티와 일치하는지만 검사 (#300)
     show-sql: false
+    defer-datasource-initialization: false   # main의 true를 덮어씀. true면 Flyway와 순환 의존으로 기동 실패
+  flyway:
+    enabled: true   # main은 7단계까지 false (#300)
   sql:
     init:
       mode: never          # 테스트에서는 시드를 넣지 않는다 (.env의 SEED_ENABLED와 무관하게)
