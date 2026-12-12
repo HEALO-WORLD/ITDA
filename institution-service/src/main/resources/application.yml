@@ -22,6 +22,8 @@ spring:
     init:
       mode: ${SEED_ENABLED:never}
       data-locations: classpath:seed/local-seed.sql
+  flyway:
+    enabled: false   # 3단계(test)·7단계(main)에서 켬, #300
   data:
     redis:
       host: ${REDIS_HOST:localhost}
