@@ -82,7 +82,8 @@ services:
     environment:
       <<: *app-env
       JWT_SECRET: ${JWT_SECRET:?.env에 JWT_SECRET을 설정하세요}
-      SEED_ENABLED: ${SEED_ENABLED:-never}
+      # local이면 기동할 때 로컬 시드(seed/local-seed.sql)를 넣는다. 값이 없으면 default (운영·EC2는 설정하지 않는다)
+      SPRING_PROFILES_ACTIVE: ${INSTITUTION_PROFILES_ACTIVE:-default}
       DEV_TOKEN_ENABLED: ${DEV_TOKEN_ENABLED:-false}
     depends_on:
       <<: *app-depends
