@@ -298,8 +298,9 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 # 오류가 난 span
 { status = error }
 
-# Kafka 소비 실패와 DLT 이동
+# Kafka 소비 실패와 DLT 이동 (발행 span은 messaging.destination.name, 소비 span은 messaging.source.name 속성을 쓴다)
 { span.messaging.destination.name =~ ".*-dlt" }
+{ span.messaging.source.name =~ ".*-dlt" }
 { name =~ ".*-dlt process" }
 
 # 500ms보다 오래 걸린 Gateway 요청
@@ -308,8 +309,9 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 # Outbox 발행 구간
 { name = "outbox publish" }
 
-# 장비 장애 이벤트 전파
+# 장비 장애 이벤트 전파 (발행 · 소비)
 { span.messaging.destination.name = "equipment-events" }
+{ span.messaging.source.name = "equipment-events" }
 
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
@@ -351,7 +353,7 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 
 - 운영(EC2) 환경 배포와 검증
 - 도입 전후 CPU·메모리·API 응답 시간 비교
-- Kafka 재시도(backoff) 시도별 span 구조. 업무 예외는 재시도 제외로 분류되어 있고, DB 일시 장애는 재현하지 않았다
+- ~~Kafka 재시도(backoff) 시도별 span 구조~~ → Testcontainers 통합 테스트로 검증 (`SlotCommandRetryTracingIntegrationTest` 등, 시도마다 같은 부모의 형제 consumer span, DLT send는 마지막 시도의 자식)
 - Tempo 72시간 보관 후 실제 삭제
 - 운영 샘플링 비율
 
