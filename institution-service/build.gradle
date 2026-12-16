@@ -51,6 +51,9 @@ dependencies {
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
+	// Kafka 재시도·DLT 추적 통합 테스트: 실제 브로커(Testcontainers)와 종료된 span을 메모리에서 확인하는 exporter (버전은 Boot BOM)
+	testImplementation 'org.testcontainers:testcontainers-kafka'
+	testImplementation 'io.opentelemetry:opentelemetry-sdk-testing'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'
