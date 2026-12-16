@@ -13,6 +13,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.slf4j.MDC;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.NestedExceptionUtils;
@@ -204,14 +205,27 @@ public class KafkaConfig {
 
     // DLT 메시지를 DB에 저장하는 컨슈머 전용 팩토리
     // 기본 팩토리를 쓰면 저장 실패 시 "-dlt-dlt"로 보내고 넘어가 메시지가 유실되므로, 실패해도 포기하지 않는 정책을 따로 둔다
+    //
+    // 분산 추적: 이 팩토리는 직접 생성해 Boot의 ConcurrentKafkaListenerContainerFactoryConfigurer를 거치지 않으므로
+    // spring.kafka.listener.* 설정이 자동으로 적용되지 않는다. 그래서 추적·로그 상관관계에 필요한 두 가지만 명시적으로 적용한다
+    // - observation: 기본 팩토리와 같은 속성(spring.kafka.listener.observation-enabled)을 읽는다. 켜지면 컨테이너가
+    //   DLT 레코드 헤더의 traceparent(DLT 발행 span)를 부모로 consumer span을 만들고, 처리 중 로그 MDC에 traceId가 들어간다
+    // - MDC: 기본 팩토리와 같은 RecordInterceptor(eventId·eventType)를 재사용한다. DLT 레코드는 원본 헤더를 그대로 복사해 온다
+    // configurer로 일괄 적용하지 않는 이유: ack-mode(record)·auto-startup 등까지 함께 바뀌어 기존 DLT 동작
+    // (ack mode 기본값 BATCH, 무한 재시도 에러 핸들러)이 달라진다. 이번 변경은 추적 계측만 추가하고 처리 정책은 그대로 둔다
     @Bean(DEAD_LETTER_CONTAINER_FACTORY)
     public ConcurrentKafkaListenerContainerFactory<Object, Object> deadLetterListenerContainerFactory(
-            ConsumerFactory<Object, Object> consumerFactory) {
+            ConsumerFactory<Object, Object> consumerFactory,
+            KafkaProperties kafkaProperties,
+            RecordInterceptor<Object, Object> mdcRecordInterceptor) {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         // 저장 실패(DB 장애 등)는 복구될 때까지 10초 간격으로 무한 재시도한다 (recoverer가 없어 DLT로 다시 보내지 않음)
         // 에러 핸들러를 @Bean으로 등록하면 CommonErrorHandler 빈이 2개가 되어 기본 팩토리가 kafkaErrorHandler를 쓰지 않게 되므로 여기서 직접 생성한다
         factory.setCommonErrorHandler(new DefaultErrorHandler(new FixedBackOff(10_000L, FixedBackOff.UNLIMITED_ATTEMPTS)));
+        // 컨테이너는 observation이 켜져 있으면 ApplicationContext에서 ObservationRegistry 빈을 찾아 쓴다 (팩토리 빈이 컨텍스트를 넘겨준다)
+        factory.getContainerProperties().setObservationEnabled(kafkaProperties.getListener().isObservationEnabled());
+        factory.setRecordInterceptor(mdcRecordInterceptor);
         return factory;
     }
 }

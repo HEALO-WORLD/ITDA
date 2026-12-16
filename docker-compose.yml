@@ -129,8 +129,89 @@ services:
       - prometheus
     restart: unless-stopped
 
+  # Tempo는 root가 아닌 사용자(UID 10001)로 실행된다.
+  # Named Volume의 쓰기 권한이 없으면 WAL 및 Trace 블록 저장에 실패할 수 있으므로
+  # Tempo 실행 전에 저장소의 소유권을 초기화한다.
+  tempo-init:
+    image: busybox:1.37
+
+    # 볼륨 소유권을 변경하기 위해 초기화 컨테이너만 root로 실행한다.
+    user: "0"
+    command: [ "chown", "-R", "10001:10001", "/var/tempo" ]
+
+    volumes:
+      - tempo-data:/var/tempo
+
+  # 분산 추적 데이터(Trace)의 저장 및 조회를 담당한다.
+  # 단일 EC2 환경에 맞춰 모든 컴포넌트를 하나의 컨테이너로 실행한다.
+  tempo:
+    # 실행 환경의 일관성을 위해 latest 대신 이미지 버전을 명시한다.
+    image: grafana/tempo:3.1.1
+    container_name: itda-tempo
+
+    command:
+      # 모든 Tempo 컴포넌트를 단일 프로세스로 실행한다.
+      - "-target=all"
+      - "-config.file=/etc/tempo.yml"
+
+    # 기존 컨테이너 로그 크기 제한 정책을 동일하게 적용한다.
+    logging: *default-logging
+
+    # 관측 시스템의 메모리 사용량 증가가 업무 서비스에 미치는 영향을 줄인다.
+    # 실제 Trace 수집량 및 조회 부하를 측정한 후 조정한다.
+    mem_limit: 512m
+
+    volumes:
+      # 설정 파일은 컨테이너 내부에서 수정되지 않도록 읽기 전용으로 연결한다.
+      - ./docker/tempo/tempo.yml:/etc/tempo.yml:ro
+
+      # 컨테이너가 재생성되어도 기존 Trace 데이터를 유지한다.
+      - tempo-data:/var/tempo
+
+    # 볼륨 권한 초기화가 정상적으로 완료된 후 Tempo를 실행한다.
+    depends_on:
+      tempo-init:
+        condition: service_completed_successfully
+
+    # 예기치 않은 종료 또는 Docker 데몬 재시작 시 자동으로 복구한다.
+    # 사용자가 명시적으로 중지한 컨테이너는 자동 재시작하지 않는다.
+    restart: unless-stopped
+
+  # 각 Spring Boot 서비스에서 생성한 Trace를 중앙에서 수집·처리한다.
+  # 애플리케이션과 Trace 저장소를 분리하여 수집 정책을 독립적으로 관리한다.
+  otel-collector:
+    image: otel/opentelemetry-collector:0.166.0
+    container_name: itda-otel-collector
+
+    command:
+      - "--config=/etc/otelcol/config.yaml"
+
+    logging: *default-logging
+
+    # Trace 수집량이 급증하더라도 Collector가 호스트 메모리를 과도하게
+    # 사용하는 것을 방지한다. memory_limiter와 함께 적용한다.
+    mem_limit: 256m
+
+    ports:
+      # IntelliJ 등 호스트에서 실행하는 Spring Boot 서비스의 Trace 수집을 지원한다.
+      # 외부 네트워크에서 직접 접근하지 못하도록 Loopback 주소에만 바인딩한다.
+      # Docker 내부 서비스는 otel-collector:4318로 직접 접근한다.
+      - "127.0.0.1:4318:4318"
+
+    volumes:
+      # 수집 파이프라인 설정을 읽기 전용으로 연결한다.
+      - ./docker/otel/otel-collector.yml:/etc/otelcol/config.yaml:ro
+
+    # Trace 저장 대상인 Tempo를 먼저 시작한다.
+    # 단순 depends_on은 서비스의 준비 완료(Readiness)까지 보장하지 않는다.
+    depends_on:
+      - tempo
+
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
   grafana-data:
   kafka-data:
+  tempo-data:
