@@ -342,17 +342,93 @@ class OutboxPublisherTest {
         assertThat(tracer.currentSpan()).isNull();
     }
 
+    // ---------- 스케줄러 실행 span 안에서의 부모 결정 ----------
+    // 실제 실행에서는 @Scheduled Observation이 만든 "task outboxPublisher.publish" span이 현재 span이다.
+    // 이 span은 Tempo로 보내지 않으므로(InfrastructureSpanExportingPredicate) 발행 span이 그 자식이 되면 부모 없는 조각이 된다.
+
     @Test
-    @DisplayName("traceparent가 없으면 trace 없이 그대로 발행한다")
-    void publishesWithoutTrace() {
+    @DisplayName("traceparent가 없으면 스케줄러 span의 자식이 아니라 새 trace의 루트 span으로 발행한다")
+    void publishesAsNewRootWithoutTraceParent() {
         OutboxEvent event = event("HoldRequested");
         given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
         brokerAccepts();
 
-        publisher.publish();
+        Span task = publishInsideSchedulerSpan();
 
-        assertThat(spansAtSend).containsExactly((Span) null);
+        SpanData publish = publishSpan();
+        assertThat(publish.getParentSpanContext().isValid()).isFalse();
+        assertThat(publish.getTraceId()).isNotEqualTo(task.context().traceId());
+        assertThat(spansAtSend).singleElement()   // Kafka 헤더도 새 trace로 전파
+                .satisfies(span -> assertThat(span.context().spanId()).isEqualTo(publish.getSpanId()));
         verify(outboxEventRepository).markPublished(eq(event.getId()), any());
+    }
+
+    @Test
+    @DisplayName("형식이 잘못된 traceparent도 스케줄러 span을 부모로 삼지 않는다")
+    void invalidTraceParentDoesNotAttachToSchedulerSpan() {
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-잘못된-traceparent-값");
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        brokerAccepts();
+
+        Span task = publishInsideSchedulerSpan();
+
+        SpanData publish = publishSpan();
+        assertThat(publish.getParentSpanContext().isValid()).isFalse();
+        assertThat(publish.getTraceId()).isNotEqualTo(task.context().traceId());
+    }
+
+    @Test
+    @DisplayName("유효한 traceparent는 스케줄러 span 안에서도 저장된 trace를 잇는다")
+    void validTraceParentWinsOverSchedulerSpan() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-" + traceId + "-00f067aa0ba902b7-01");
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        brokerAccepts();
+
+        publishInsideSchedulerSpan();
+
+        SpanData publish = publishSpan();
+        assertThat(publish.getTraceId()).isEqualTo(traceId);
+        assertThat(publish.getParentSpanId()).isEqualTo("00f067aa0ba902b7");
+    }
+
+    @Test
+    @DisplayName("샘플링되지 않은 traceparent는 span을 기록하지 않고 같은 trace context만 전파한다")
+    void unsampledTraceParentIsPropagatedWithoutRecording() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-" + traceId + "-00f067aa0ba902b7-00");   // flags 00 = 샘플링 안 됨
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        brokerAccepts();
+
+        publishInsideSchedulerSpan();
+
+        assertThat(spanExporter.getFinishedSpanItems()).noneMatch(s -> s.getName().equals("outbox publish"));
+        assertThat(spansAtSend).singleElement().satisfies(span -> {
+            assertThat(span.context().traceId()).isEqualTo(traceId);
+            assertThat(span.context().sampled()).isFalse();   // 다음 서비스도 기록하지 않도록 그대로 전파
+        });
+        verify(outboxEventRepository).markPublished(eq(event.getId()), any());
+    }
+
+    // 스케줄러 실행 span을 현재 span으로 둔 채 발행하고, 발행 뒤에도 그 span이 현재 span으로 복원되는지 확인한다
+    private Span publishInsideSchedulerSpan() {
+        Span task = tracer.nextSpan().name("task outboxPublisher.publish").start();
+        try (Tracer.SpanInScope ignored = tracer.withSpan(task)) {
+            publisher.publish();
+            assertThat(tracer.currentSpan().context().spanId()).isEqualTo(task.context().spanId());
+        } finally {
+            task.end();
+        }
+        return task;
+    }
+
+    private SpanData publishSpan() {
+        return spanExporter.getFinishedSpanItems().stream()
+                .filter(span -> span.getName().equals("outbox publish"))
+                .findFirst().orElseThrow();
     }
 
     @Test
