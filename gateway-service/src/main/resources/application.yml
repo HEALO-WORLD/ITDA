@@ -101,20 +101,44 @@ eureka:
 management:
   server:
     port: ${MANAGEMENT_PORT:18080}
+
   tracing:
     sampling:
-      probability: 1.0   # 개발 단계: 모든 요청 샘플링 (운영 시 낮춤)
+      # 로컬 검증 단계에서는 모든 요청을 추적한다.
+      # 운영 환경에서는 부하 측정 결과에 따라 샘플링 비율을 조정한다.
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+
+    export:
+      otlp:
+        # 실행 환경에 따라 외부 Trace 전송 여부를 제어한다.
+        enabled: ${TRACING_EXPORT_ENABLED:false}
+
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          # IDE 실행 시 localhost, Docker 실행 시 서비스 이름을 사용한다.
+          endpoint: ${OTEL_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+          transport: http
+
+  otlp:
+    metrics:
+      export:
+        # 메트릭은 기존 Prometheus 수집 방식을 유지한다.
+        enabled: false
+
   endpoints:
     web:
       exposure:
         include: health, prometheus
+
   metrics:
     tags:
       application: ${spring.application.name}
     distribution:
       percentiles-histogram:
-        "[http.server.requests]": true   # p95/p99 계산용 bucket 메트릭 노출
-
+        "[http.server.requests]": true
+        
 jwt:
   secret: ${JWT_SECRET}
   # public-paths는 삭제 → 아래 gateway.policy.public-rules로 이동

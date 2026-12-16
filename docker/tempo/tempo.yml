@@ -1,0 +1,50 @@
+# Grafana Tempo 설정
+# OpenTelemetry Collector에서 전달받은 Trace를 저장하고 조회할 수 있도록 구성한다.
+# 현재 IT:DA는 단일 EC2 환경이므로 별도의 분산 클러스터 없이
+# Monolithic 모드(-target=all)로 운영한다.
+
+server:
+  # Grafana에서 Trace를 조회하기 위한 HTTP API 포트
+  http_listen_port: 3200
+
+distributor:
+  # 외부에서 전달된 Trace를 수신하고 내부 처리 컴포넌트에 전달한다.
+  receivers:
+    otlp:
+      protocols:
+        http:
+          # OpenTelemetry Collector의 OTLP/HTTP 요청을 수신한다.
+          endpoint: 0.0.0.0:4318
+
+        grpc:
+          # OTLP/gRPC 방식의 Trace 수신을 지원한다.
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    # 단일 EC2 환경에서 별도의 Object Storage 운영 비용과 복잡도를 줄이기 위해
+    # 로컬 파일 시스템을 Trace 저장소로 사용한다.
+    # 향후 다중 인스턴스 환경으로 확장할 경우 S3 등의 저장소 도입을 검토한다.
+    backend: local
+
+    wal:
+      # Trace가 최종 저장 블록으로 기록되기 전 사용하는 WAL 저장 경로
+      path: /var/tempo/wal
+
+    local:
+      # 최종 Trace 데이터 블록을 저장하는 경로
+      # Docker Named Volume을 연결하여 컨테이너 재생성 시에도 데이터를 유지한다.
+      path: /var/tempo/blocks
+
+overrides:
+  defaults:
+    compaction:
+      # Trace 데이터가 지속적으로 누적되어 디스크를 채우는 것을 방지한다.
+      # 기본 보관 기간(14일) 대신 초기 운영에서는 3일간 보관한다.
+      # 실제 Trace 수집량과 디스크 사용량을 측정한 후 조정한다.
+      block_retention: 72h
+
+usage_report:
+  # Grafana Labs로 전송되는 익명 사용 통계 보고를 비활성화한다.
+  reporting_enabled: false
+

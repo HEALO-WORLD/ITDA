@@ -24,10 +24,14 @@ dependencies {
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0'
 	implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
-	implementation 'org.springframework.boot:spring-boot-micrometer-tracing-brave'
-	implementation 'io.micrometer:micrometer-tracing-bridge-brave'
+	// Micrometer Tracing을 OpenTelemetry 구현체로 연결하고 OTLP로 Collector에 Trace를 보낸다 (Brave 대체)
+	// Brave를 함께 두면 Tracer 구현체가 두 개가 되므로 Brave 의존성은 두지 않는다
+	implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 	implementation 'org.springframework.boot:spring-boot-starter-kafka'
 	implementation 'org.springframework.cloud:spring-cloud-starter-openfeign'
+	// Feign 호출을 Micrometer Observation으로 감싸 CLIENT span을 만들고 traceparent 헤더를 전파한다
+	// spring-cloud-openfeign은 이 모듈(MicrometerObservationCapability)이 있을 때만 연동을 켠다. 없으면 slot → institution 호출이 별도 trace로 끊긴다
+	implementation 'io.github.openfeign:feign-micrometer'
 	implementation 'org.springframework.cloud:spring-cloud-starter-loadbalancer'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 	compileOnly 'org.projectlombok:lombok'
@@ -39,6 +43,10 @@ dependencies {
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
 	testImplementation 'org.testcontainers:testcontainers-kafka'
+	// Outbox trace 테스트에서 실제 OpenTelemetry SDK로 span을 만들고, 종료된 span(부모·오류 상태)을 메모리에서 확인한다
+	// starter는 bridge를 runtime 범위로만 제공하므로 테스트 코드가 직접 쓰는 bridge는 테스트 컴파일 범위에 둔다 (버전은 Boot BOM)
+	testImplementation 'io.micrometer:micrometer-tracing-bridge-otel'
+	testImplementation 'io.opentelemetry:opentelemetry-sdk-testing'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'

@@ -1,16 +1,22 @@
 package healoworld.slot_service.global.outbox;
 
-import brave.Tracing;
 import healoworld.slot_service.global.config.ClockConfig;
 import healoworld.slot_service.support.FixedClockConfig;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
-import io.micrometer.tracing.brave.bridge.BraveCurrentTraceContext;
-import io.micrometer.tracing.brave.bridge.BravePropagator;
-import io.micrometer.tracing.brave.bridge.BraveTracer;
-import io.micrometer.tracing.brave.bridge.W3CPropagation;
+import io.micrometer.tracing.otel.bridge.OtelCurrentTraceContext;
+import io.micrometer.tracing.otel.bridge.OtelPropagator;
+import io.micrometer.tracing.otel.bridge.OtelTracer;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.propagation.ContextPropagators;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,8 +58,10 @@ class OutboxPublisherTest {
 
     private OutboxPublisher outboxPublisher;
 
-    // 운영과 같은 W3C 전파 방식의 실제 Brave tracer
-    private Tracing tracing;
+    // 운영과 같은 OpenTelemetry 구현체 + W3C 전파 방식의 실제 tracer
+    // 종료된 span은 메모리 exporter로 받아 부모·오류 상태·종료 여부를 확인한다
+    private SdkTracerProvider tracerProvider;
+    private InMemorySpanExporter spanExporter;
     private Tracer tracer;
 
     private SimpleMeterRegistry meterRegistry;
@@ -62,16 +70,22 @@ class OutboxPublisherTest {
     void setUp() {
         ZoneId zone = ClockConfig.ZONE;
         Clock clock = Clock.fixed(FixedClockConfig.NOW.atZone(zone).toInstant(), zone);
-        tracing = Tracing.newBuilder().traceId128Bit(true).propagationFactory(new W3CPropagation()).build();
-        tracer = new BraveTracer(tracing.tracer(), new BraveCurrentTraceContext(tracing.currentTraceContext()));
+        spanExporter = InMemorySpanExporter.create();
+        tracerProvider = SdkTracerProvider.builder()
+                .addSpanProcessor(SimpleSpanProcessor.create(spanExporter))
+                .build();
+        io.opentelemetry.api.trace.Tracer otelTracer = tracerProvider.get("test");
+        tracer = new OtelTracer(otelTracer, new OtelCurrentTraceContext(), event -> { });
+        OtelPropagator propagator = new OtelPropagator(
+                ContextPropagators.create(W3CTraceContextPropagator.getInstance()), otelTracer);
         meterRegistry = new SimpleMeterRegistry();
         outboxPublisher = new OutboxPublisher(outboxEventRepository, kafkaTemplate, clock,
-                tracer, new BravePropagator(tracing), new OutboxPublishMetrics(meterRegistry));
+                tracer, propagator, new OutboxPublishMetrics(meterRegistry));
     }
 
     @AfterEach
     void tearDown() {
-        tracing.close();
+        tracerProvider.close();
     }
 
     @Test
@@ -140,21 +154,94 @@ class OutboxPublisherTest {
         assertThat(tracer.currentSpan()).isNull();   // 발행 후 span 범위를 닫는다
     }
 
+    // ---------- 스케줄러 실행 span 안에서의 부모 결정 ----------
+    // 실제 실행에서는 @Scheduled Observation이 만든 "task outboxPublisher.publish" span이 현재 span이다.
+    // 이 span은 Tempo로 보내지 않으므로(InfrastructureSpanExportingPredicate) 발행 span이 그 자식이 되면 부모 없는 조각이 된다.
+
     @Test
-    void traceparent가_없으면_trace_없이_발행한다() {
+    void traceparent가_없으면_스케줄러_span의_자식이_아니라_새_trace의_루트로_발행한다() {
         OutboxEvent event = outboxEvent("HoldExpired");
         when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
-
-        AtomicReference<Object> spanWhenSending = new AtomicReference<>("미호출");
+        AtomicReference<Span> spanWhenSending = new AtomicReference<>();
         when(kafkaTemplate.send(any(ProducerRecord.class))).thenAnswer(invocation -> {
             spanWhenSending.set(tracer.currentSpan());
             return success();
         });
 
-        outboxPublisher.publish();
+        Span task = publishInsideSchedulerSpan();
 
-        assertThat(spanWhenSending.get()).isNull();
+        SpanData publish = publishSpan();
+        assertThat(publish.getParentSpanContext().isValid()).isFalse();
+        assertThat(publish.getTraceId()).isNotEqualTo(task.context().traceId());
+        assertThat(spanWhenSending.get().context().spanId()).isEqualTo(publish.getSpanId());   // Kafka 헤더도 새 trace로 전파
         verify(outboxEventRepository).markPublished(event.getId(), FixedClockConfig.NOW);
+    }
+
+    @Test
+    void 형식이_잘못된_traceparent도_스케줄러_span을_부모로_삼지_않는다() {
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-잘못된-traceparent-값");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(success());
+
+        Span task = publishInsideSchedulerSpan();
+
+        SpanData publish = publishSpan();
+        assertThat(publish.getParentSpanContext().isValid()).isFalse();
+        assertThat(publish.getTraceId()).isNotEqualTo(task.context().traceId());
+    }
+
+    @Test
+    void 유효한_traceparent는_스케줄러_span_안에서도_저장된_trace를_잇는다() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-" + traceId + "-00f067aa0ba902b7-01");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(success());
+
+        publishInsideSchedulerSpan();
+
+        SpanData publish = publishSpan();
+        assertThat(publish.getTraceId()).isEqualTo(traceId);
+        assertThat(publish.getParentSpanId()).isEqualTo("00f067aa0ba902b7");
+    }
+
+    @Test
+    void 샘플링되지_않은_traceparent는_span을_기록하지_않고_같은_trace_context만_전파한다() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-" + traceId + "-00f067aa0ba902b7-00");   // flags 00 = 샘플링 안 됨
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        AtomicReference<Span> spanWhenSending = new AtomicReference<>();
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenAnswer(invocation -> {
+            spanWhenSending.set(tracer.currentSpan());
+            return success();
+        });
+
+        publishInsideSchedulerSpan();
+
+        assertThat(spanExporter.getFinishedSpanItems()).noneMatch(s -> s.getName().equals("outbox publish"));
+        assertThat(spanWhenSending.get().context().traceId()).isEqualTo(traceId);
+        assertThat(spanWhenSending.get().context().sampled()).isFalse();   // 다음 서비스도 기록하지 않도록 그대로 전파
+        verify(outboxEventRepository).markPublished(event.getId(), FixedClockConfig.NOW);
+    }
+
+    // 스케줄러 실행 span을 현재 span으로 둔 채 발행하고, 발행 뒤에도 그 span이 현재 span으로 복원되는지 확인한다
+    private Span publishInsideSchedulerSpan() {
+        Span task = tracer.nextSpan().name("task outboxPublisher.publish").start();
+        try (Tracer.SpanInScope ignored = tracer.withSpan(task)) {
+            outboxPublisher.publish();
+            assertThat(tracer.currentSpan().context().spanId()).isEqualTo(task.context().spanId());
+        } finally {
+            task.end();
+        }
+        return task;
+    }
+
+    private SpanData publishSpan() {
+        return spanExporter.getFinishedSpanItems().stream()
+                .filter(span -> span.getName().equals("outbox publish"))
+                .findFirst().orElseThrow();
     }
 
     @Test
@@ -352,6 +439,66 @@ class OutboxPublisherTest {
         assertThat(spanWhenSending.get()).isNotNull();
         assertThat(tracer.currentSpan()).isNull();   // 보내는 동안만 현재 범위로 둔다
         verify(outboxEventRepository).markPublished(event.getId(), FixedClockConfig.NOW);
+    }
+
+    @Test
+    void 저장된_traceparent의_span을_부모로_outbox_publish_span을_만들고_ack가_오면_종료한다() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        String parentSpanId = "00f067aa0ba902b7";
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-" + traceId + "-" + parentSpanId + "-01");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(success());
+
+        outboxPublisher.publish();
+
+        List<SpanData> ended = spanExporter.getFinishedSpanItems();
+        assertThat(ended).hasSize(1);
+        SpanData span = ended.getFirst();
+        assertThat(span.getName()).isEqualTo("outbox publish");
+        assertThat(span.getTraceId()).isEqualTo(traceId);
+        assertThat(span.getParentSpanId()).isEqualTo(parentSpanId);
+        assertThat(span.getStatus().getStatusCode()).isNotEqualTo(StatusCode.ERROR);
+        assertThat(Context.current()).isSameAs(Context.root());   // 발행 후 스레드에 trace context가 남지 않는다
+    }
+
+    @Test
+    void ack가_실패하면_span에_오류를_기록하고_종료한_뒤_재시도_횟수를_올린다() {
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        when(kafkaTemplate.send(any(ProducerRecord.class)))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("브로커 응답 없음")));
+
+        outboxPublisher.publish();
+
+        List<SpanData> ended = spanExporter.getFinishedSpanItems();
+        assertThat(ended).hasSize(1);
+        assertThat(ended.getFirst().getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+        verify(outboxEventRepository).increaseRetryCount(event.getId(), FixedClockConfig.NOW);
+        verify(outboxEventRepository, never()).markPublished(any(), any());
+        assertThat(Context.current()).isSameAs(Context.root());
+    }
+
+    @Test
+    void 저장된_traceparent가_형식에_맞지_않으면_새_trace로_발행하고_발행은_정상_처리한다() {
+        OutboxEvent event = outboxEvent("SlotHeld");
+        event.assignTraceParent("00-잘못된-traceparent-값");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+
+        AtomicReference<Span> spanWhenSending = new AtomicReference<>();
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenAnswer(invocation -> {
+            spanWhenSending.set(tracer.currentSpan());
+            return success();
+        });
+
+        outboxPublisher.publish();
+
+        assertThat(spanWhenSending.get()).isNotNull();
+        SpanData span = spanExporter.getFinishedSpanItems().getFirst();
+        assertThat(span.getParentSpanContext().isValid()).isFalse();   // 복원할 부모가 없으니 새 trace의 루트가 된다
+        verify(outboxEventRepository).markPublished(event.getId(), FixedClockConfig.NOW);
+        assertThat(Context.current()).isSameAs(Context.root());
     }
 
     private List<OutboxEvent> outboxEvents(int count) {
