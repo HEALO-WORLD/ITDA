@@ -1,14 +1,20 @@
 package healoworld.referral_service.global.outbox;
 
-import brave.Tracing;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
-import io.micrometer.tracing.brave.bridge.BraveCurrentTraceContext;
-import io.micrometer.tracing.brave.bridge.BravePropagator;
-import io.micrometer.tracing.brave.bridge.BraveTracer;
-import io.micrometer.tracing.brave.bridge.W3CPropagation;
+import io.micrometer.tracing.otel.bridge.OtelCurrentTraceContext;
+import io.micrometer.tracing.otel.bridge.OtelPropagator;
+import io.micrometer.tracing.otel.bridge.OtelTracer;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.propagation.ContextPropagators;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.AfterEach;
@@ -46,13 +52,15 @@ import static org.mockito.Mockito.verify;
  * - 발행이 실패하면 재시도 횟수만 올리고 그 회차를 멈춰, 뒤 이벤트가 앞 이벤트보다 먼저 나가지 않게 한다
  *   (Kafka 중지 중 생성한 의뢰는 미발행으로 남았다가 재기동 후 순서대로 발행된다: SIT_012-2·3)
  * - 저장 시점의 traceparent가 있으면 같은 trace 안에서 발행한다
- * - Tracer는 실제 Brave 구현을 써서 trace 이어짐을 확인한다 (OutboxTraceListenerTest와 같은 구성)
+ * - Tracer는 운영과 같은 OpenTelemetry 구현을 써서 trace 이어짐을 확인한다 (OutboxTraceListenerTest와 같은 구성)
+ *   종료된 span은 메모리 exporter로 받아 부모·오류 상태·종료 여부를 확인한다
  */
 class OutboxPublisherTest {
 
     private OutboxEventRepository outboxEventRepository;
     private KafkaTemplate<String, String> kafkaTemplate;
-    private Tracing tracing;
+    private SdkTracerProvider tracerProvider;
+    private InMemorySpanExporter spanExporter;
     private Tracer tracer;
     private SimpleMeterRegistry meterRegistry;
     private OutboxPublisher publisher;
@@ -65,16 +73,22 @@ class OutboxPublisherTest {
     void setUp() {
         outboxEventRepository = mock(OutboxEventRepository.class);
         kafkaTemplate = mock(KafkaTemplate.class);
-        tracing = Tracing.newBuilder().traceId128Bit(true).propagationFactory(new W3CPropagation()).build();
-        tracer = new BraveTracer(tracing.tracer(), new BraveCurrentTraceContext(tracing.currentTraceContext()));
+        spanExporter = InMemorySpanExporter.create();
+        tracerProvider = SdkTracerProvider.builder()
+                .addSpanProcessor(SimpleSpanProcessor.create(spanExporter))
+                .build();
+        io.opentelemetry.api.trace.Tracer otelTracer = tracerProvider.get("test");
+        tracer = new OtelTracer(otelTracer, new OtelCurrentTraceContext(), event -> { });
+        OtelPropagator propagator = new OtelPropagator(
+                ContextPropagators.create(W3CTraceContextPropagator.getInstance()), otelTracer);
         meterRegistry = new SimpleMeterRegistry();
-        publisher = new OutboxPublisher(outboxEventRepository, kafkaTemplate, tracer, new BravePropagator(tracing),
+        publisher = new OutboxPublisher(outboxEventRepository, kafkaTemplate, tracer, propagator,
                 new OutboxPublishMetrics(meterRegistry));
     }
 
     @AfterEach
     void tearDown() {
-        tracing.close();
+        tracerProvider.close();
     }
 
     @Test
@@ -339,6 +353,63 @@ class OutboxPublisherTest {
 
         assertThat(spansAtSend).containsExactly((Span) null);
         verify(outboxEventRepository).markPublished(eq(event.getId()), any());
+    }
+
+    @Test
+    @DisplayName("저장된 traceparent의 span을 부모로 outbox publish span을 만들고, ack가 오면 종료해 스레드에 context를 남기지 않는다")
+    void endsPublishSpanAfterAck() {
+        String traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+        String parentSpanId = "00f067aa0ba902b7";
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-" + traceId + "-" + parentSpanId + "-01");
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        brokerAccepts();
+
+        publisher.publish();
+
+        assertThat(spanExporter.getFinishedSpanItems()).singleElement().satisfies(span -> {
+            assertThat(span.getName()).isEqualTo("outbox publish");
+            assertThat(span.getTraceId()).isEqualTo(traceId);
+            assertThat(span.getParentSpanId()).isEqualTo(parentSpanId);
+            assertThat(span.getStatus().getStatusCode()).isNotEqualTo(StatusCode.ERROR);
+        });
+        assertThat(Context.current()).isSameAs(Context.root());
+    }
+
+    @Test
+    @DisplayName("ack가 실패하면 발행 span에 오류를 기록하고 종료한 뒤 재시도 횟수를 올린다")
+    void marksPublishSpanErrorOnAckFailure() {
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        given(kafkaTemplate.send(any(ProducerRecord.class)))
+                .willReturn(CompletableFuture.failedFuture(new RuntimeException("브로커 응답 없음")));
+
+        publisher.publish();
+
+        List<SpanData> ended = spanExporter.getFinishedSpanItems();
+        assertThat(ended).singleElement()
+                .satisfies(span -> assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR));
+        verify(outboxEventRepository).increaseRetryCount(eq(event.getId()), any());
+        verify(outboxEventRepository, never()).markPublished(any(), any());
+        assertThat(Context.current()).isSameAs(Context.root());
+    }
+
+    @Test
+    @DisplayName("저장된 traceparent가 형식에 맞지 않으면 새 trace로 발행하고 발행은 정상 처리한다")
+    void publishesInNewTraceWhenTraceParentInvalid() {
+        OutboxEvent event = event("HoldRequested");
+        event.assignTraceParent("00-잘못된-traceparent-값");
+        given(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).willReturn(List.of(event));
+        brokerAccepts();
+
+        publisher.publish();
+
+        assertThat(spansAtSend).singleElement().isNotNull();
+        assertThat(spanExporter.getFinishedSpanItems()).singleElement()
+                .satisfies(span -> assertThat(span.getParentSpanContext().isValid()).isFalse());
+        verify(outboxEventRepository).markPublished(eq(event.getId()), any());
+        assertThat(Context.current()).isSameAs(Context.root());
     }
 
     // ---------- 발행 대기 메트릭 ----------
