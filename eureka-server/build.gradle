@@ -24,8 +24,9 @@ ext {
 dependencies {
 	implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-server'
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
-	implementation 'org.springframework.boot:spring-boot-micrometer-tracing-brave'
-	implementation 'io.micrometer:micrometer-tracing-bridge-brave'
+	// Micrometer Tracing을 OpenTelemetry 구현체로 연결하고 OTLP로 Collector에 Trace를 보낸다 (Brave 대체)
+	// Eureka의 업무 요청은 등록·heartbeat·레지스트리 조회뿐이라 trace 가치는 낮지만, 5개 모듈의 추적 구현체를 하나로 맞춘다
+	implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 	testImplementation 'org.springframework.boot:spring-boot-starter-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'

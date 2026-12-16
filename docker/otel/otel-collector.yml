@@ -1,0 +1,86 @@
+# OpenTelemetry Collector 설정
+# 애플리케이션에서 생성한 Trace를 수집·처리하고 Tempo로 전달한다.
+# 기존 Prometheus의 메트릭 수집과 분리하여 Trace 전용 파이프라인으로 구성한다.
+
+receivers:
+  # OTLP(OpenTelemetry Protocol) 기반 Trace 수신
+  otlp:
+    protocols:
+      grpc:
+        # OTLP/gRPC 방식의 표준 수신 포트
+        endpoint: 0.0.0.0:4317
+      http:
+        # Spring Boot의 OTLP/HTTP Exporter가 Trace를 전송하는 포트
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Trace 유입량이 급증할 때 Collector의 메모리 고갈(OOM)을 방지한다.
+  # 메모리 초과 시 데이터 수신을 일시적으로 제한하여 과부하를 완화한다.
+  memory_limiter:
+    # 메모리 사용량 확인 주기
+    check_interval: 1s
+
+    # Collector의 메모리 제한 기준(MiB)
+    limit_mib: 180
+
+    # 순간적인 메모리 사용량 증가를 고려한 여유 공간
+    # Soft Limit = limit_mib - spike_limit_mib (140MiB)
+    spike_limit_mib: 40
+
+  # [민감 정보 2차 방어선] URL 관련 Span 속성에서 쿼리스트링·fragment·사용자 정보(userinfo)를 제거한다.
+  # 1차 방어선은 애플리케이션(Gateway의 QueryStrippingGatewayObservationConvention)이며, 이 단계는 앞으로 추가될
+  # 계측(다른 라이브러리, 다른 서비스, 설정 실수)이 쿼리스트링을 기록하더라도 Tempo에 저장되지 않게 하는 보조 장치다.
+  #
+  # - 대상 키: 현재 계측(Micrometer)이 쓰는 http.uri, http.url, uri와 OpenTelemetry 표준 키 url.full, http.target.
+  #   url.query는 값 전체가 쿼리스트링이므로 키를 삭제하고, url.fragment도 같은 이유로 삭제한다.
+  # - 남기는 값: scheme, host, port, path. 상태 코드, Trace ID, 부모·자식 관계, 다른 속성은 바꾸지 않는다.
+  # - IsString 조건: 속성이 없거나 문자열이 아니면(예: 숫자) 해당 구문을 건너뛴다. 없는 키 delete_key는 오류가 아니다.
+  # - Feign의 템플릿 URL(?role={role})도 쿼리 부분이 함께 제거된다. 값이 아닌 이름이지만 규칙을 단순하게 유지하기 위해 예외를 두지 않는다.
+  # - "$$1"은 Collector 설정의 환경변수 치환을 피하기 위한 이스케이프이며, OTTL에는 "$1"(첫 번째 그룹)로 전달된다.
+  transform/redact-url:
+    # 구문 실행 오류 시 동작. propagate(기본값)는 해당 데이터 묶음을 전달하지 않는다(fail-closed).
+    # ignore는 오류를 로그로만 남기고 "가리지 못한 원본"을 Tempo로 보낼 수 있으므로(fail-open), 의료 데이터 특성상 propagate를 선택했다.
+    # 위 IsString 조건과 문자열 정규식만 사용하므로 실행 오류는 정상 상황에서 발생하지 않는다.
+    error_mode: propagate
+    trace_statements:
+      - statements:
+          - delete_key(span.attributes, "url.query")
+          - delete_key(span.attributes, "url.fragment")
+          # 1) userinfo 제거: scheme://user:pw@host → scheme://host
+          - replace_pattern(span.attributes["http.uri"], "^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#@]*@", "$$1") where IsString(span.attributes["http.uri"])
+          - replace_pattern(span.attributes["http.url"], "^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#@]*@", "$$1") where IsString(span.attributes["http.url"])
+          - replace_pattern(span.attributes["url.full"], "^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#@]*@", "$$1") where IsString(span.attributes["url.full"])
+          # 2) 쿼리스트링·fragment 제거: 첫 ? 또는 # 이후 전체
+          - replace_pattern(span.attributes["http.uri"], "[?#].*$", "") where IsString(span.attributes["http.uri"])
+          - replace_pattern(span.attributes["http.url"], "[?#].*$", "") where IsString(span.attributes["http.url"])
+          - replace_pattern(span.attributes["url.full"], "[?#].*$", "") where IsString(span.attributes["url.full"])
+          - replace_pattern(span.attributes["http.target"], "[?#].*$", "") where IsString(span.attributes["http.target"])
+          - replace_pattern(span.attributes["uri"], "[?#].*$", "") where IsString(span.attributes["uri"])
+
+  # 개별 Span을 묶어서 전송하여 네트워크 요청 횟수와 처리 비용을 줄인다.
+  batch:
+    # 배치 크기에 도달하지 않아도 일정 시간이 지나면 전송한다.
+    timeout: 2s
+
+    # 배치 전송을 시작하는 Span 개수 기준(최대 크기 제한은 아님)
+    send_batch_size: 512
+
+exporters:
+  # 수집 및 처리된 Trace를 OTLP/HTTP 방식으로 Tempo에 전달한다.
+  otlp_http:
+    # Docker Compose 내부 네트워크의 서비스 이름을 사용한다.
+    # Trace 전송 경로인 /v1/traces는 Exporter가 자동으로 추가한다.
+    endpoint: http://tempo:4318
+
+service:
+  pipelines:
+    # Receiver → Processor → Exporter 순서로 Trace를 처리한다.
+    # Metrics와 Logs는 기존 및 별도 관측 시스템에서 관리한다.
+    traces:
+      receivers: [ otlp ]
+
+      # 메모리 제한을 먼저 적용하여 과부하 상태에서 배치가 쌓이는 것을 방지한다.
+      # 민감 정보 제거는 배치 전에 수행해 이후 단계(배치, 전송 재시도 큐)에 원본 값이 머무르지 않게 한다.
+      processors: [ memory_limiter, transform/redact-url, batch ]
+
+      exporters: [ otlp_http ]
