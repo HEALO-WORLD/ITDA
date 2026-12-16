@@ -1,0 +1,29 @@
+# main에는 dev에서 온 PR만 머지한다.
+# 브랜치 보호(Ruleset)에서 이 job("main 출발 브랜치 확인")을 필수 체크로 지정해야 머지 버튼이 잠긴다
+name: Main Source Check
+
+on:
+  pull_request:
+    branches: [ main ]
+    # base를 main으로 바꾼 PR(edited)도 다시 검사한다
+    types: [ opened, reopened, synchronize, edited ]
+
+permissions: {}   # 저장소 내용을 읽지 않는다
+
+jobs:
+  source-branch:
+    name: main 출발 브랜치 확인
+    runs-on: ubuntu-latest
+    steps:
+      - name: 출발 브랜치가 dev인지 확인
+        env:
+          # 브랜치 이름은 PR 작성자가 정하는 값이라 run에 직접 넣지 않고 환경 변수로 넘긴다 (스크립트 주입 방지)
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ] || [ "$HEAD_REF" != "dev" ]; then
+            echo "::error::main에는 이 저장소의 dev 브랜치에서만 머지할 수 있습니다. 현재 출발 브랜치: $HEAD_REPO:$HEAD_REF"
+            exit 1
+          fi
+          echo "출발 브랜치 확인 완료: $HEAD_REF"
