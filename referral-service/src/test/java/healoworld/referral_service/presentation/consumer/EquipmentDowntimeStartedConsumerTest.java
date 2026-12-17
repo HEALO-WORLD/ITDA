@@ -242,6 +242,18 @@ class EquipmentDowntimeStartedConsumerTest {
     }
 
     @Test
+    @DisplayName("지원하지 않는 이벤트 타입 값(검증 전 입력)은 예외 메시지에 넣지 않는다")
+    void unsupportedEventTypeValueIsNotInMessage() {
+        String marker = "ITDA-VIRTUAL-MARKER-7f3c";
+        ConsumerRecord<String, String> record = createRecord("equipment-1", "{}", "Unknown-" + marker);
+
+        assertThatThrownBy(() -> consumer.consume(record))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasNoCause()
+                .message().doesNotContain(marker);
+    }
+
+    @Test
     @DisplayName("잘못된 JSON을 수신하면 파싱 예외가 발생한다")
     void malformedJson() {
 

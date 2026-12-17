@@ -32,7 +32,7 @@ public class SlotResultConsumer {
 
         log.info("slot-results 수신. eventId={}, eventType={}", id, eventType);
 
-        UUID eventId = UUID.fromString(id);
+        UUID eventId = parseEventId(id);
 
         Optional<SlotResultType> type = SlotResultType.from(eventType);
         if (type.isEmpty()) {
@@ -52,5 +52,15 @@ public class SlotResultConsumer {
         }
 
         slotResultService.handle(eventId, type.get(), message.reservationId());
+    }
+
+    // UUID.fromString은 실패 시 입력값을 예외 메시지에 넣는다 ("Invalid UUID string: <입력값>")
+    // 입력값이 span 오류 정보·로그로 나가지 않게 고정 문구의 같은 예외 유형(재시도 제외)으로 바꾸고, 원래 예외는 cause로 잇지 않는다
+    private static UUID parseEventId(String id) {
+        try {
+            return UUID.fromString(id);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("eventId 헤더가 UUID 형식이 아닙니다.");
+        }
     }
 }
