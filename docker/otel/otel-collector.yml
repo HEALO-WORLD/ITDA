@@ -57,6 +57,32 @@ processors:
           - replace_pattern(span.attributes["http.target"], "[?#].*$", "") where IsString(span.attributes["http.target"])
           - replace_pattern(span.attributes["uri"], "[?#].*$", "") where IsString(span.attributes["uri"])
 
+  # [민감 정보 2차 방어선] 예외 메시지·스택트레이스와 span 상태 설명을 Tempo에 저장하지 않는다.
+  # Micrometer(OtelSpan.error)는 예외가 나면 exception 이벤트에 exception.type·message·stacktrace(cause 메시지 포함)를 쓰고,
+  # span 상태 설명(status.message)에 예외 메시지를 그대로 쓴다. 앱 코드의 예외 메시지는 입력값을 넣지 않게 고쳤지만,
+  # 라이브러리 예외(JSON 파싱 오류의 입력 일부, DB 제약 위반의 행 값, spring-messaging의 실패 메시지 등)는 앱에서 막기 어렵다.
+  #
+  # - exception.message: 값이 있으면 고정 문구 "redacted"로 바꾼다 (이벤트 이름·예외 유형과 관계없이 모두)
+  # - exception.stacktrace: 삭제한다. 스택에는 cause 체인의 메시지가 함께 들어간다
+  # - span.status.message: 값이 있으면 "redacted"로 바꾼다. 상태 코드(ERROR)는 그대로다
+  # - 남기는 값: exception.type, 이벤트 이름·시각, 상태 코드, Trace·Span ID, 부모·자식 관계, 시작·종료 시각, 다른 속성
+  # - 업무 예외(BaseException)도 예외 없이 같은 규칙을 적용한다. 클래스 이름만으로 메시지가 안전하다고 보장할 수 없기 때문이다.
+  #   업무 오류의 종류(ErrorCode)는 Trace에 남지 않으므로 Kafka 실패는 DLT의 x-failure-summary·DLT 저장 테이블, HTTP는 응답 상태와 로그로 본다
+  # - span 속성의 exception.message·exception.stacktrace도 같은 이유로 지운다 (현재 계측은 쓰지 않지만 다른 계측이 쓸 수 있다)
+  # - 조건은 값의 존재 여부만 본다. exception.type이 없거나 비어 있어도 같은 규칙이 적용된다
+  # - 경로마다 실행 단위(context)가 다르므로 span 구문과 span event 구문을 다른 묶음으로 나눈다
+  transform/redact-exception:
+    # transform/redact-url과 같은 이유로 fail-closed. 고정 문자열 대입과 키 삭제만 쓰므로 정상 상황에서 실행 오류는 나지 않는다
+    error_mode: propagate
+    trace_statements:
+      - statements:
+          - set(span.status.message, "redacted") where span.status.message != nil and span.status.message != ""
+          - delete_key(span.attributes, "exception.message")
+          - delete_key(span.attributes, "exception.stacktrace")
+      - statements:
+          - set(spanevent.attributes["exception.message"], "redacted") where spanevent.attributes["exception.message"] != nil
+          - delete_key(spanevent.attributes, "exception.stacktrace")
+
   # 개별 Span을 묶어서 전송하여 네트워크 요청 횟수와 처리 비용을 줄인다.
   batch:
     # 배치 크기에 도달하지 않아도 일정 시간이 지나면 전송한다.
@@ -81,6 +107,6 @@ service:
 
       # 메모리 제한을 먼저 적용하여 과부하 상태에서 배치가 쌓이는 것을 방지한다.
       # 민감 정보 제거는 배치 전에 수행해 이후 단계(배치, 전송 재시도 큐)에 원본 값이 머무르지 않게 한다.
-      processors: [ memory_limiter, transform/redact-url, batch ]
+      processors: [ memory_limiter, transform/redact-url, transform/redact-exception, batch ]
 
       exporters: [ otlp_http ]

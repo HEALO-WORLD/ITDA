@@ -47,11 +47,11 @@ public class KafkaConfig {
     @Bean
     public DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<String, String> kafkaTemplate) {
         // 실패한 메시지를 "원본토픽-dlt"의 같은 파티션으로 보낸다
-        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(kafkaTemplate);
-
-        // 예외 메시지 원문, 스택 트레이스 제거
-        recoverer.excludeHeader(DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd.EX_MSG, DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd.EX_STACKTRACE);
-        recoverer.setHeadersFunction((record, ex) -> new RecordHeaders().add(FAILURE_SUMMARY_HEADER, describe(ex).getBytes(StandardCharsets.UTF_8)));
+        // 예외 메시지 원문·스택트레이스 헤더는 만들지 않고, 원본 레코드에 이미 있던 같은 헤더(중복 포함)도 지운다
+        DeadLetterPublishingRecoverer recoverer = new SanitizingDeadLetterPublishingRecoverer(kafkaTemplate);
+        // 대신 입력값이 없는 실패 요약을 싣는다. SingleRecordHeader라 원본에 같은 이름 헤더가 있으면 덮어쓴다
+        recoverer.setHeadersFunction((record, ex) -> new RecordHeaders().add(new DeadLetterPublishingRecoverer.SingleRecordHeader(
+                FAILURE_SUMMARY_HEADER, describe(ex).getBytes(StandardCharsets.UTF_8))));
 
         // 기본: 1초 간격으로 3번 재시도
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, 3L));

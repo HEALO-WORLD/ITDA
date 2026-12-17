@@ -80,6 +80,17 @@ class SlotResultConsumerTest {
         verifyNoInteractions(slotResultService);
     }
 
+    @Test
+    @DisplayName("UUID가 아닌 eventId 헤더 값(검증 전 입력)은 예외 메시지에 넣지 않고 원래 예외도 cause로 잇지 않는다")
+    void invalidEventIdValueIsNotInMessage() {
+        String marker = "ITDA-VIRTUAL-MARKER-7f3c";
+
+        assertThatThrownBy(() -> slotResultConsumer.consume(marker, "SlotHeld", PAYLOAD))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasNoCause()
+                .message().doesNotContain(marker);
+    }
+
     private void stubPayload(UUID reservationId) {
         SlotResultMessage message = new SlotResultMessage(UUID.randomUUID(), "SlotHeld", LocalDateTime.now(), UUID.randomUUID(), reservationId);
         given(jsonMapper.readValue(PAYLOAD, SlotResultMessage.class)).willReturn(message);

@@ -59,7 +59,7 @@ flowchart LR
     Apps -- "OTLP/HTTP :4318<br/>(SpanExportingPredicate로 인프라 span 제외)" --> COL
     subgraph COL["OpenTelemetry Collector 0.166.0"]
         direction LR
-        R[otlp receiver] --> ML[memory_limiter] --> TR["transform/redact-url<br/>(URL 쿼리 제거)"] --> B[batch] --> E[otlp_http]
+        R[otlp receiver] --> ML[memory_limiter] --> TR["transform/redact-url<br/>(URL 쿼리 제거)"] --> TX["transform/redact-exception<br/>(예외 메시지·스택 제거)"] --> B[batch] --> E[otlp_http]
     end
     E --> TEMPO[("Grafana Tempo 3.1.1<br/>보관 72h")]
     TEMPO --> GF[Grafana 13.2.4<br/>Tempo 데이터소스]
@@ -69,7 +69,7 @@ flowchart LR
 | 구성 요소 | 역할 | 설정 파일 |
 |---|---|---|
 | Micrometer Observation + Tracing(OTel bridge) | HTTP 서버·클라이언트, Feign, Kafka, `@Scheduled` 계측. 하나의 Observation이 **메트릭과 span을 함께** 만든다 | 각 서비스 `build.gradle`, `application.yml` |
-| OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
+| OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 예외 메시지·스택트레이스 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
 | Grafana Tempo | Trace 저장·조회(TraceQL). 블록 보관 72시간 | `docker/tempo/tempo.yml` |
 | Grafana | Tempo 데이터소스(uid `tempo`) | `docker/grafana/provisioning/datasources/datasource.yml` |
 
@@ -109,6 +109,70 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 - 샘플링되지 않은 `trace_parent`(flags `00`): span을 기록하지 않고 같은 Trace Context만 다음 서비스로 전파한다(Parent-based 샘플링 유지).
 
 수정 전 코드에서는 위 경우를 검증하는 테스트 중 2건이 실패하고, 수정 후에는 통과하는 것을 확인했습니다.
+
+### 4.1 Feign 네트워크 오류 CLIENT span 보완 (Feign 13.6.1 → 13.13)
+
+**문제:** 연결 거부·연결 타임아웃·응답 타임아웃·연결 리셋처럼 Feign 호출이 `IOException`으로 끝나면 Feign CLIENT span이 Tempo에 없고 `http.client.requests` 지표도 남지 않았습니다. 응답 타임아웃은 상대 서비스가 `traceparent`를 이미 받은 뒤라, 상대의 SERVER span이 **존재하지 않는 부모**를 가리키는 조각이 됐습니다.
+
+**원인:** feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `client.execute()`를 `catch (FeignException ex)`로만 감쌌습니다. `IOException`은 이 catch를 지나쳐 `Observation.error()`·`stop()`이 불리지 않았고, `SynchronousMethodHandler`가 Observation 밖에서 `RetryableException`(status -1)으로 바꿉니다. HTTP 4xx·5xx는 `execute()`가 응답을 정상 반환한 뒤 디코더에서 `FeignException`이 되므로 영향이 없었습니다.
+
+**수정:** OpenFeign 공식 수정([PR #3407](https://github.com/OpenFeign/feign/pull/3407), 13.13에 처음 포함)을 씁니다. 모든 예외에서 `error()`를 부르고 `finally`에서 `stop()`하며, 호출 동안 `Observation.Scope`를 엽니다. slot·referral의 `build.gradle` `dependencyManagement`에서 **Feign 모듈 5개만** 13.13으로 고정했습니다(`feign-core`·`feign-micrometer`·`feign-slf4j`·`feign-form`·`feign-form-spring`). Spring Boot·Spring Cloud 버전과 다른 서비스는 바꾸지 않았습니다.
+
+| 검토한 방법 | 판단 |
+|---|---|
+| Spring Cloud 업그레이드 | 2025.1.x(spring-cloud-openfeign 5.0.x)는 최신 2025.1.5까지 13.6.1을 관리한다. 13.13 이상을 관리하는 2026.0(openfeign 5.1, Feign 13.17)은 Spring Boot 4.2 기반이라 범위 밖 |
+| `feign.version` BOM 속성 덮어쓰기 | 쓰지 않음. feign-bom 13.13의 부모 POM이 jackson-bom 2.22.0·junit-bom 6.1.0 등을 import해 **Jackson 2(2.21.7→2.22.0)·JUnit(6.0.3→6.1.0)·gson·error_prone까지 바뀌었다**([OpenFeign #3505](https://github.com/OpenFeign/feign/issues/3505)와 같은 현상) |
+| **Feign 모듈 개별 고정(채택)** | 공식 수정을 그대로 받고, Feign 외 버전은 바뀌지 않는다 |
+| Capability 하위 클래스로 직접 보완 | 동작은 같았으나 라이브러리 내부 로직을 복사해 유지해야 한다 |
+| AOP·별도 계측 | 기존 Capability와 span·지표가 중복될 위험 |
+
+**호환성 확인**
+
+- 의존성 비교(compile·runtime·testCompile·testRuntime classpath, 두 서비스): 바뀐 것은 Feign 5개(13.6.1→13.13)와 `feign-form-spring`의 직접 의존성 `commons-text`(1.13.0→1.15.0, 프로젝트 코드에서 쓰지 않음)뿐이다. 앱 이미지의 jar도 같은 결과(Jackson 2는 2.21.7 유지).
+- 바이너리 호환: spring-cloud-openfeign-core 5.0.4가 참조하는 Feign 클래스·메서드 118개를 13.13 jar에 대조. 찾지 못한 7개(상속 메서드, 선택 의존성인 hc5·http2 클라이언트)는 13.6.1에서도 똑같이 찾지 못하는 항목이라 새로 깨지는 참조는 없다.
+- 보안: 13.14~13.19 릴리스 노트에 보안 공지 없음(13.16의 CodeQL ReDoS·XSS 수정은 이 프로젝트가 쓰지 않는 모듈 대상). OSV 조회에서 13.13 모듈 5개와 commons-text 1.15.0 취약점 없음(2026-12-17 기준).
+- **위험:** Spring Cloud가 검증한 조합이 아니다. 13.6.1~13.13 사이 Feign 변경이 Spring Cloud OpenFeign 5.0.4와 충돌할 가능성은 회귀 테스트·전체 테스트·로컬 E2E로만 확인했다.
+
+**제거 조건:** Spring Cloud BOM이 Feign 13.13 이상을 관리하게 되면 두 `build.gradle`의 `dependencySet` 블록을 지우고, `FeignErrorTracing*Test`가 그대로 통과하는지 확인한다.
+
+**수정 전후(네트워크 오류 한 번)**
+
+| 항목 | 13.6.1 | 13.13 |
+|---|---|---|
+| Feign CLIENT span | 없음 | 1개, `ERROR`, `exception.type`(예: `java.net.SocketTimeoutException`), `http.status_code=CLIENT_ERROR` |
+| 상대가 받은 `traceparent` | 내보내지지 않은 span을 가리킴(응답 타임아웃 시 상대 span이 부모 없는 조각) | 실제 CLIENT span을 가리킴 |
+| `http.client.requests` | 기록 안 됨 | `error=<예외 클래스>`, `http_status_code=CLIENT_ERROR` 시계열로 1건 |
+| 호출 중 로그 MDC | 부모 span | Feign CLIENT span(예: LoadBalancer 경고 로그가 CLIENT span ID를 가짐) |
+| 업무 예외·응답 | `RetryableException`(status -1) → 각 서비스의 기존 변환 | 같음 |
+
+- 새 지표 시계열(`error≠none`)이 생긴다. 저장소의 대시보드·경보는 `http_client_requests`를 쓰지 않는다.
+- 예외 메시지·상태 설명은 Collector `transform/redact-exception`(§6.5)으로 `redacted`가 되고, `exception.type`만 남는다.
+
+**검증**
+
+- 회귀 테스트(로컬 전용 테스트 서버만 사용): referral `FeignErrorTracingIntegrationTest` 7개는 앱 전체 컨텍스트의 실제 `InstitutionClient`·LoadBalancer·타임아웃 설정으로 200·400·404·500·503 응답, 연결 거부, 응답 타임아웃, 연결 리셋, LoadBalancer 인스턴스 없음, 오류 다음 정상 요청을 확인한다. 시도당 CLIENT span 1개, 부모·Trace ID, 상대가 받은 `traceparent`, 호출 중 Observation scope, 호출 후 MDC·Observation 복원, 지표 1건(중복 없음)·태그, 예외 타입, readTimeout 2초를 본다. slot `FeignErrorTracingTest` 2개는 실제 Feign 설정으로 정상 호출과 연결 거부(업무 예외 `REFERENCE_SERVICE_UNAVAILABLE` 유지)를 본다.
+- 13.6.1로 되돌린 격리 사본에서 같은 테스트를 돌리면 referral 7개 모두, slot은 연결 거부 1개가 실패한다(네트워크 오류는 CLIENT span 0개, HTTP 응답·LoadBalancer 503은 호출 중 scope 없음). 13.13에서는 모두 통과한다.
+- 전체 테스트: slot 351개(건너뜀 1), referral 1,214개, 실패 0. Kafka 재시도·DLT 추적과 예외 정보 보호 테스트를 포함한다.
+- 연결 타임아웃(라우팅되지 않는 주소)은 환경마다 결과가 달라 자동 테스트에서 빼고 따로 실행했다: connectTimeout 1초에 끊기고 CLIENT span `ERROR`·`SocketTimeoutException`, 지표 1건.
+- 로컬 E2E(격리 Compose 프로젝트, 가상 데이터, referral → institution 호출):
+
+| 시나리오 | 응답 | Trace |
+|---|---|---|
+| 정상 예약 Saga | 201 → `CONFIRMED` | span 21개, 4개 서비스, 루트 1개, 부모 없는 span 0개(기존 구조와 같음) |
+| institution 일시 정지(응답 타임아웃) | 503 `INSTITUTION_SERVICE_UNAVAILABLE`, 2.08초 | CLIENT span `ERROR`·`SocketTimeoutException`(2,016ms). 재개 뒤 institution이 처리한 SERVER span이 이 CLIENT span의 자식으로 연결 |
+| institution 중지 직후(남은 인스턴스 정보로 접속) | 같은 503, 약 1.04초 | CLIENT span `ERROR`·`SocketTimeoutException`(connect timeout, 1,006ms), 자식 없음 |
+| 인스턴스 정보 갱신 뒤(LoadBalancer 인스턴스 없음) | 같은 503, 약 30ms | CLIENT span `UNSET`·`http.status_code=503`, 예외 이벤트 없음 |
+| institution 재시작 뒤 | 201 | span 21개, 4개 서비스 |
+
+  Prometheus `http_client_requests_seconds_count`: `SocketTimeoutException`/`CLIENT_ERROR` 5건, `503` 9건으로 보낸 요청 수와 같다. Tempo 원본 JSON에서 가상 마커·예외 메시지·스택트레이스·쿼리스트링 0건(`redacted`만 남음).
+
+**한계(바꾸지 않은 동작)**
+
+- HTTP 4xx·5xx 응답의 CLIENT span 상태는 `UNSET`이다(`http.status_code`로 구분). 13.13에서도 같다.
+- 디코더 단계의 `IOException`(응답 본문을 읽다 실패)은 span이 응답 코드로 끝난 뒤 생겨 오류로 기록되지 않는다.
+- LoadBalancer 인스턴스 없음은 예외가 아니라 503 응답이라 `UNSET`·503이다. 실제 503과는 상대 SERVER span이 없고 LoadBalancer 경고 로그가 있다는 점으로 구분한다.
+- 응답 전에 연결이 끊기면 JDK `HttpURLConnection`이 요청을 내부에서 한 번 더 보낸다(GET·POST 모두, Feign 버전과 무관한 기존 동작). CLIENT span은 Feign 시도 단위라 1개이고, 상대는 요청을 2번 받을 수 있다.
+- 운영(EC2) 환경은 검증하지 않았다.
 
 ## 5. DLT Consumer 계측 개선
 
@@ -174,7 +238,7 @@ Collector 0.166.0 core 배포판에 `transform` processor(traces: Beta)가 포�
 
 **한계(2차 방어선이 막지 못하는 것):**
 
-- 위 키 이외의 속성, span 이름, span event·예외 메시지, resource 속성 안의 민감 정보
+- 위 키 이외의 속성, span 이름, resource 속성 안의 민감 정보 (예외 메시지·스택트레이스는 §6.5의 `transform/redact-exception`이 따로 처리한다)
 - 경로(path) 자체에 들어간 개인정보(현재 API는 ID만 path에 사용)
 - Collector를 거치지 않고 다른 경로로 전송되는 데이터, 로그(로그는 별도 점검 필요)
 - Feign 템플릿 URL의 쿼리 **이름**(`?role={role}`)도 함께 제거된다(값이 아니므로 정보 손실이 작아 규칙 단순화를 택함)
@@ -182,6 +246,79 @@ Collector 0.166.0 core 배포판에 `transform` processor(traces: Beta)가 포�
 ### 6.4 수정 전 데이터 처리
 
 수정 전에 생성된 **테스트 Trace(가상 환자명 포함)는 삭제하지 않았습니다.** Tempo 보관 정책(72시간)에 따라 만료됩니다. 수정 시점 이후 데이터만 TraceQL로 따로 조회해 검증했습니다(§9.2 예시).
+
+### 6.5 Kafka 예외 정보와 DLT 헤더
+
+**발견한 문제(Kafka 재시도 추적 검증 중, 가상 마커로 재현):** 소비 실패 span에 예외 메시지가 그대로 기록되었다.
+
+- Micrometer `OtelSpan.error()`는 `exception` 이벤트에 `exception.type`·`exception.message`·`exception.stacktrace`(cause 체인 메시지 포함)를 쓰고, **span 상태 설명(status message)에도 예외 메시지**를 쓴다.
+- 앱 예외 메시지에 검증 전 입력이 들어가 있었다: slot `SlotCommandConsumer`(필수 필드 누락 시 **메시지 본문 전체**, 키·slotId, eventType 헤더 값), referral `EquipmentDowntimeStartedConsumer`(eventType 헤더 값), referral `SlotResultConsumer`(`UUID.fromString` 실패 메시지의 eventId 헤더 값), institution `EquipmentAvailabilityConsumer`(`Enum.valueOf` 실패 메시지의 status 값).
+- 라이브러리 예외 메시지에도 입력이 들어간다: Jackson 파싱 오류(입력 토큰 최대 256자), DB 제약 위반(행 값), spring-messaging 예외의 `toString()`(실패 메시지의 payload·헤더, 스택트레이스 첫 줄에 나타남).
+- institution DLT 레코드에는 Spring Kafka 기본 헤더 `kafka_dlt-exception-message`·`kafka_dlt-exception-stacktrace`가 그대로 실렸다. slot·referral은 `excludeHeader(EX_MSG, EX_STACKTRACE)`로 새로 만들지는 않았지만, **원본 레코드에 이미 같은 이름의 헤더가 있으면 그대로 복사되어 남았다**(아래 근거).
+
+**1차 방어선 — 애플리케이션**
+
+| 위치 | 변경 |
+|---|---|
+| 컨슈머 4곳의 예외 메시지 | 입력값(본문·키·헤더 값)을 넣지 않는 고정 문구로 바꿨다. 예외 **유형은 그대로**(`IllegalArgumentException`)라 재시도 제외 분류와 DLT 이동은 바뀌지 않는다. `UUID.fromString`·`Enum.valueOf`는 미리 검사해 고정 문구의 같은 유형으로 던지고, 원래 예외를 cause로 잇지 않는다(cause 메시지도 스택트레이스에 남기 때문) |
+| DLT 헤더(3개 서비스 공통) | `SanitizingDeadLetterPublishingRecoverer`: `excludeHeader(EX_MSG, EX_STACKTRACE)`로 이번 실패의 헤더를 만들지 않고, `createProducerRecord`에서 값·키 예외의 메시지·스택트레이스 헤더 4종을 **같은 이름 전부(중복 포함)** 지운다 |
+| 실패 요약 `x-failure-summary` | institution에도 추가했다(slot·referral과 같은 형식). 업무 예외는 `BaseException errorCode=<코드> message=<ErrorCode 고정 문구>`, 그 외는 가장 안쪽 원인의 클래스 이름(+SQLState)만 쓴다. `SingleRecordHeader`로 원본에 같은 이름 헤더가 있어도 1개로 덮어쓴다 |
+
+DLT 헤더를 `createProducerRecord`에서 지운 근거(spring-kafka 4.1.2 소스):
+
+- `DeadLetterPublishingRecoverer.accept()`는 원본 헤더를 복사(`new RecordHeaders(record.headers().toArray())`)한 뒤 DLT 헤더를 더하고 `createProducerRecord(record, tp, headers, ...)`를 호출한다. 이 메서드는 Javadoc에서 "Subclasses can override this method to customize the producer record"로 안내하는 확장 지점이고, 모든 헤더(예외 헤더·원본 위치 헤더·`headersFunction`)가 정해진 **마지막 단계**다.
+- `DeadLetterRecordManager.appendOrReplace()`는 `whichHeaders`에 포함된 헤더만 기존 값을 지우고(`stripPreviousExceptionHeaders`) 새로 쓴다. `excludeHeader`로 뺀 헤더는 아무 일도 하지 않으므로 **원본에서 복사된 값이 남는다.**
+- 대안 `setExceptionHeadersCreator`도 복사된 헤더를 받으므로 지울 수는 있다. 다만 "기본 헤더를 모두 대신한다"는 계약이라 예외 클래스(FQCN)·원인 클래스 헤더를 직접 다시 만들어야 하고, `headersFunction`이 나중에 더하는 헤더는 거치지 않는다. 기본 동작을 그대로 쓰고 마지막에 지우는 방식을 택했다.
+- 재시도 횟수·백오프·재시도 제외 예외·DLT 대상 토픽과 파티션·전송 방식·ACK는 바꾸지 않았다(기존 정책 테스트 그대로 통과).
+
+| DLT 헤더 | 처리 |
+|---|---|
+| `kafka_dlt-exception-message`, `kafka_dlt-exception-stacktrace`, `kafka_dlt-key-exception-message`, `kafka_dlt-key-exception-stacktrace` | 만들지 않고, 원본에 있던 값도 모두 삭제 |
+| `kafka_dlt-exception-fqcn`, `kafka_dlt-exception-cause-fqcn`, `kafka_dlt-original-*`(topic·partition·offset·timestamp·consumer group) | 유지 |
+| 원본 헤더 `eventId`, `eventType`, `traceparent` | 유지 (DLT 저장·재처리, DLT 소비 span 연결) |
+| `x-failure-summary` | 이번 실패의 요약 1개로 덮어씀 |
+| 원본 key·payload | **그대로** (재처리 데이터) |
+
+**2차 방어선 — Collector `transform/redact-exception`**
+
+| 대상 | 처리 |
+|---|---|
+| span event 속성 `exception.message` | 값이 있으면 고정 문구 `redacted` |
+| span event 속성 `exception.stacktrace` | 삭제 |
+| span 상태 설명(`status.message`) | 값이 있으면 `redacted`. 상태 코드(ERROR)는 유지 |
+| span 속성 `exception.message`·`exception.stacktrace` | 삭제(현재 계측은 쓰지 않지만 다른 계측이 쓸 수 있다) |
+| 유지 | `exception.type`, 이벤트 이름·시각, 상태 코드, Trace·Span ID, 부모·자식 관계, 시작·종료 시각, 그 밖의 속성 |
+
+- **업무 예외(`BaseException`)도 같은 규칙을 적용한다.** 현재 `BaseException`은 ErrorCode의 고정 문구만 메시지로 쓰지만, 클래스 이름만으로 앞으로도 메시지가 안전하다고 보장할 수 없다. 그래서 Trace에서는 업무 오류의 종류(ErrorCode)를 볼 수 없다. Kafka 실패는 DLT의 `x-failure-summary`와 DLT 저장 테이블(`failure_summary`), HTTP 오류는 응답 상태 코드와 서비스 로그로 확인한다. ErrorCode를 span 속성으로 남기려면 별도 계측이 필요해 이번 범위에서 제외했다.
+- 조건은 값이 있는지만 본다. `exception.type`이 없거나 nil이어도, 한 span에 exception 이벤트가 여러 개여도, exception 이벤트 없이 ERROR 상태만 있어도 같은 규칙이 적용된다.
+- span 구문과 span event 구문은 실행 단위(context)가 달라 다른 묶음으로 나눴다. `error_mode: propagate`(fail-closed), 파이프라인 순서 `memory_limiter → transform/redact-url → transform/redact-exception → batch`.
+- **HTTP·Feign span에도 적용된다.** 예외로 끝난 HTTP 서버 span과 Feign 클라이언트 span의 상태 설명·예외 메시지가 `redacted`가 된다(예: Feign의 `Read timed out executing GET http://...`의 URL). HTTP 상태 코드·`http.url`·`exception.type`은 남는다.
+
+**보호 범위와 한계(과장하지 않기 위해 명시)**
+
+| 구간·데이터 | 이번 변경 후 |
+|---|---|
+| 앱 컨슈머 4곳이 만드는 예외 메시지 | 입력값 없음(앱에서 제거) |
+| 라이브러리 예외 메시지·스택트레이스(Jackson, DB, spring-messaging 등) | **앱에서는 그대로 만들어진다.** Collector가 Tempo 저장 전에 지운다 |
+| 앱 → Collector 전송 구간 | 라이브러리 예외 메시지는 원문 그대로 OTLP/HTTP(평문, Docker 내부 네트워크·loopback)로 Collector까지 간다. Collector 메모리에서만 처리되고 저장되지 않는다 |
+| Collector를 거치지 않는 경로 | 보호하지 않는다(현재 Trace 전송 경로는 Collector 하나) |
+| DLT 헤더 | 예외 메시지·스택트레이스 헤더 4종 제거(기존 값·중복 포함) |
+| DLT 원본 payload·key, DLT 저장 테이블의 payload | **그대로 남는다.** 재처리에 필요한 원본이라 의도된 동작이다. 접근 통제는 Kafka·DB 권한으로 한다 |
+| 로그 | **이번 범위 밖.** Spring Kafka `DefaultErrorHandler`·`DeadLetterPublishingRecoverer`의 자체 로그는 예외 스택을, Boot 기본 `LoggingProducerListener`는 전송 실패 시 key·payload 일부를 남길 수 있다(후속 이슈) |
+| 이미 Tempo에 저장된 Trace | 바꾸지 않는다(§6.4와 같이 72시간 보관 후 만료) |
+| 진단 정보 | 예외 메시지·스택트레이스가 Trace에서 사라진다. 실패 위치는 서비스 로그(traceId로 검색), DLT 이동 로그의 메시지 없는 스택(slot·referral `FailureLoggingRetryListener`), `exception.type`으로 찾는다 |
+| fail-closed | 구문 실행 오류가 나면 그 데이터 묶음 전체가 Tempo로 가지 않는다(Trace 유실). 고정 문자열 대입·키 삭제만 써서 정상 상황에서는 오류가 나지 않는다 |
+
+**검증**
+
+- 단위 테스트: 컨슈머 예외 메시지·cause에 입력 마커가 없다(slot 3건, referral 2건). DLT 헤더: 원본에 2번씩 넣은 예외 헤더 4종·실패 요약에 마커를 넣어도 DLT 레코드에는 예외 헤더 0개, 요약 1개, 마커 0건이고, FQCN·원인 FQCN·원본 위치·`traceparent`·`eventId`·key·payload는 유지된다(3개 서비스). 수정 전 코드로 되돌리면 이 테스트들이 실패하는 것을 확인했다.
+- 통합 테스트(Testcontainers Kafka·Postgres, 실제 `@KafkaListener` 경로): slot·institution에서 본문·상태 값·이전 예외 헤더에 마커를 넣어 DLT로 보냈을 때, 그 Trace의 모든 span(시도·DLT send·DLT process)의 상태 설명·속성·이벤트 속성과 DLT 헤더, DLT 저장 요약에 마커가 없다. DLT payload에는 마커가 그대로 있다(정상).
+- Collector: `validate` 통과. 실제 설정 파일로 띄운 임시 Collector → 임시 Tempo에 가상 마커 31개를 넣은 span 10개(ERROR+exception, BaseException, `exception.type` 없음·nil, exception 이벤트 2개+일반 이벤트, 이벤트 없는 ERROR, span 속성 exception.*, Feign 형태의 HTTP 오류, 정상 span, URL 쿼리)를 보내 Tempo 원본 JSON 전체에서 마커 0건. Trace·Span·부모 ID·시각·상태 코드·`exception.type`·일반 이벤트 유지, URL 쿼리 제거(redact-url 회귀 없음).
+- 로컬 전체 실행(앱 4개 + Kafka + Postgres + Collector + Tempo, 기존 로컬 데이터와 분리한 별도 compose 프로젝트, 가상 데이터): 가상 마커를 넣은 실패 메시지 5종(slot 필수 필드 누락+이전 예외 헤더 중복, slot JSON 파싱 오류, referral eventId 형식 오류, referral eventType 헤더 누락(spring-messaging 예외), institution 알 수 없는 상태 값)과 정상 예약 Saga를 실행했다.
+  - Tempo 원본 Trace JSON 8건 전체에서 마커 0건, `stacktrace` 문자열 0건. ERROR span의 상태 설명·`exception.message`는 `redacted`, `exception.type`은 원래 클래스(Jackson·spring-messaging 포함) 유지.
+  - 정상 예약 Saga: `CONFIRMED`, span 21개, 4개 서비스, 루트 1개(§8.2와 같음), ERROR span 0개.
+  - DLT 토픽 5건: 예외 메시지·스택트레이스 헤더 0개, `x-failure-summary` 1개(클래스 이름), FQCN·원인 FQCN·`traceparent` 유지, payload에는 마커가 그대로 있음(정상). referral eventId 형식 오류 건은 **입력 자체가 `eventId` 헤더였으므로 DLT의 원본 `eventId` 헤더에 마커가 남는다**(원본 헤더는 재처리를 위해 그대로 복사하는 설계, 보호 대상 아님).
+  - DLT 저장 테이블(slot·referral) 4건: `failure_summary`는 클래스 이름만, payload에는 마커가 그대로 있다. 모든 컨슈머 그룹 lag 0(DLT 이동 후 커밋).
 
 ## 7. 불필요한 Trace 수집 개선
 
@@ -313,6 +450,9 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 { span.messaging.destination.name = "equipment-events" }
 { span.messaging.source.name = "equipment-events" }
 
+# Feign 네트워크 오류(연결 거부·타임아웃 등). HTTP 4xx·5xx 응답은 UNSET이라 span.http.status_code로 따로 본다 (§4.1)
+{ kind = client && status = error && span.http.status_code = "CLIENT_ERROR" }
+
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
 ```
@@ -359,11 +499,14 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
-- feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡는다. 연결 거부 같은 `IOException`이 나면 Feign CLIENT span이 종료되지 않아 Trace에 남지 않는다. 이때도 호출한 서비스의 SERVER span(503)과 로그의 traceId로는 추적할 수 있다.
+- ~~feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡아 `IOException`이면 Feign CLIENT span이 남지 않는다~~ → slot·referral에서 Feign 13.13으로 고정해 해결(§4.1). HTTP 4xx·5xx span 상태(`UNSET`)와 디코더 단계 `IOException`은 그대로다.
 - 장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다(스케줄러가 새 루트를 연다).
 - 남은 유휴 Trace의 약 76%는 장비 중단 수명주기 tick이다(업무 스케줄러라 유지).
 
-**후속 개선 후보:** 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 연결 실패 span 보완, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+- Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
+- Trace에서 업무 오류 종류(ErrorCode)는 보이지 않는다(§6.5). 필요하면 고정 값만 쓰는 span 속성 계측을 따로 검토한다.
+
+**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 ## 12. 참고 자료
 

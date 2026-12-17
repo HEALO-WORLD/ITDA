@@ -313,7 +313,7 @@ Copy-Item .env.example .env
 | `JWT_SECRET`                                   | JWT 서명·검증               | 개발·운영 환경마다 별도 관리               |
 | `GRAFANA_ADMIN_PASSWORD`                       | Grafana 관리자 로그인       | 기본/빈 비밀번호 사용 금지                 |
 | `SWAGGER_ENABLED`                              | Gateway 통합 Swagger 활성화 | 기본 `false`; 로컬에서만 선택적으로 `true` |
-| `SEED_ENABLED`                                 | 개발용 데이터 초기화        | 기본 `never`; 실서비스에서는 활성화 금지   |
+| `INSTITUTION_PROFILES_ACTIVE`                  | institution 프로필(Compose) | `local`이면 개발용 데이터 삽입; 실서비스에서는 설정 금지 |
 | `DEV_TOKEN_ENABLED`                            | 개발용 임시 토큰 API        | 기본 `false`; 실서비스에서는 활성화 금지   |
 | `INCIDENT_PROCESSING_SCHEDULER_ENABLED`        | 장애 후속 처리 스케줄러     | 앱 Compose에서 `true` 설정                 |
 | `RESERVATION_RECONCILIATION_SCHEDULER_ENABLED` | 예약 정합성 점검            | 앱 Compose에서 `true` 설정                 |

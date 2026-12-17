@@ -4,6 +4,7 @@ import healoworld.slot_service.application.event.command.HoldRequestedEvent;
 import healoworld.slot_service.application.service.SlotCommandHandler;
 import healoworld.slot_service.domain.entity.Slot;
 import healoworld.slot_service.domain.enums.SlotStatus;
+import healoworld.slot_service.global.config.KafkaConfig;
 import healoworld.slot_service.global.deadletter.DeadLetterEvent;
 import healoworld.slot_service.global.deadletter.DeadLetterEventRepository;
 import healoworld.slot_service.global.deadletter.DeadLetterStatus;
@@ -316,6 +317,51 @@ class SlotCommandRetryTracingIntegrationTest extends PostgresContainerSupport {
         assertDeadLetterSaved(sent, IllegalArgumentException.class);
     }
 
+    // 민감 정보 회귀 검증용 가상 마커 (실제 환자 정보 아님)
+    private static final String MARKER = "ITDA-VIRTUAL-MARKER-7f3c";
+
+    @Test
+    @DisplayName("5c. 민감 정보: 본문·이전 예외 헤더에 넣은 마커가 span 오류 정보·DLT 헤더·DLT 저장 요약에 남지 않는다. 저장된 payload에는 원본 그대로 남는다")
+    void unvalidatedInputIsNotExposedInSpanOrDltHeaders() {
+        Slot slot = slotRepository.save(SlotFixture.available());
+        UUID eventId = UUID.randomUUID();
+        // reservationId 누락 + 본문에 마커 (가상 데이터). 수정 전에는 본문 전체가 예외 메시지에 들어갔다
+        String payload = """
+                {"eventId":"%s","eventType":"HoldRequested","occurredAt":"2026-10-30T10:00:00","slotId":"%s","reservationId":null,"memo":"%s"}
+                """.formatted(eventId, slot.getId(), MARKER).strip();
+        Sent sent = send(slot.getId().toString(), eventId, HoldRequestedEvent.TYPE, payload, record -> {
+            // 다른 경로에서 DLT를 거쳐 다시 들어온 메시지처럼 예외 헤더를 같은 이름으로 2번씩 싣는다
+            for (int i = 0; i < 2; i++) {
+                for (String name : List.of(KafkaHeaders.DLT_EXCEPTION_MESSAGE, KafkaHeaders.DLT_EXCEPTION_STACKTRACE,
+                        KafkaHeaders.DLT_KEY_EXCEPTION_MESSAGE, KafkaHeaders.DLT_KEY_EXCEPTION_STACKTRACE,
+                        KafkaConfig.FAILURE_SUMMARY_HEADER)) {
+                    record.headers().add(name, (MARKER + " 이전 실패").getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        });
+
+        List<SpanData> attempts = awaitProcessSpans(sent, 1);
+        DltSpans dlt = awaitDltSpans(sent);
+        awaitCommitted(GROUP_ID, TOPIC, sent.offset + 1);
+
+        assertError(attempts.getFirst(), IllegalArgumentException.class);
+        assertDltChain(attempts.getFirst(), dlt);
+        // 앱이 만드는 span(시도·DLT send·DLT process)의 status description·속성·이벤트 속성에 마커가 없다
+        for (SpanData span : spansOf(sent.traceId)) {
+            assertThat(span.getStatus().getDescription()).as(span.getName() + " status").doesNotContain(MARKER);
+            span.getAttributes().forEach((key, value) ->
+                    assertThat(String.valueOf(value)).as(span.getName() + " " + key).doesNotContain(MARKER));
+            span.getEvents().forEach(event -> event.getAttributes().forEach((key, value) ->
+                    assertThat(String.valueOf(value)).as(span.getName() + " " + key).doesNotContain(MARKER)));
+        }
+        // DLT 저장: 실패 요약·예외 클래스에는 마커가 없고, payload는 재처리용 원본이라 마커가 그대로 있다
+        DeadLetterEvent saved = assertDeadLetterSaved(sent, IllegalArgumentException.class);
+        assertThat(saved.getFailureSummary()).isEqualTo("IllegalArgumentException");
+        assertThat(saved.getPayload()).contains(MARKER);
+        verify(slotCommandHandler, never()).handleHoldRequested(any());
+        assertUntouched(slot.getId(), sent.eventId);
+    }
+
     @Test
     @DisplayName("5b. 재시도 제외(JSON 파싱 오류): 시도 1번 ERROR(JacksonException 계열) 후 바로 DLT")
     void notRetryableJsonFailureGoesToDltImmediately() {
@@ -534,6 +580,11 @@ class SlotCommandRetryTracingIntegrationTest extends PostgresContainerSupport {
 
     // referral의 발행 span을 흉내 낸 고유 traceparent를 싣는다. 이 traceId로만 span을 골라 테스트끼리 섞이지 않게 한다
     private Sent send(String key, UUID eventId, String eventType, String payload) {
+        return send(key, eventId, eventType, payload, record -> { });
+    }
+
+    private Sent send(String key, UUID eventId, String eventType, String payload,
+                      java.util.function.Consumer<ProducerRecord<String, String>> customizer) {
         String traceId = randomHex(32);
         String parentSpanId = randomHex(16);
         sentTraceIds.add(traceId);
@@ -541,6 +592,7 @@ class SlotCommandRetryTracingIntegrationTest extends PostgresContainerSupport {
         record.headers().add("eventId", eventId.toString().getBytes(StandardCharsets.UTF_8));
         record.headers().add("eventType", eventType.getBytes(StandardCharsets.UTF_8));
         record.headers().add("traceparent", ("00-" + traceId + "-" + parentSpanId + "-01").getBytes(StandardCharsets.UTF_8));
+        customizer.accept(record);
         RecordMetadata metadata = produce(record);
         return new Sent(traceId, parentSpanId, eventId, metadata.offset());
     }

@@ -227,6 +227,39 @@ class SlotCommandConsumerTest {
         verify(slotCommandHandler, never()).handleReleaseSlot(any());
     }
 
+    // 예외 메시지는 span 오류 정보(exception.message·status)와 로그로 그대로 나간다
+    // 검증되지 않은 입력(헤더·키·본문)에 넣은 가상 마커가 예외 메시지·cause 어디에도 남지 않아야 한다
+    private static final String MARKER = "ITDA-VIRTUAL-MARKER-7f3c";
+
+    @Test
+    void 지원하지_않는_eventType_값은_예외_메시지에_넣지_않는다() {
+        assertNoMarker(() -> consumer.consume(record(slotId.toString(), "Unknown-" + MARKER, holdRequestedJson(slotId))));
+    }
+
+    @Test
+    void 필수_필드가_없을_때_메시지_본문을_예외_메시지에_넣지_않는다() {
+        String json = """
+                {"eventId":"%s","eventType":"HoldRequested","slotId":"%s","memo":"%s"}
+                """.formatted(eventId, slotId, MARKER);
+
+        assertNoMarker(() -> consumer.consume(record(slotId.toString(), "HoldRequested", json)));
+    }
+
+    @Test
+    void 메시지_키가_다를_때_키와_slotId를_예외_메시지에_넣지_않는다() {
+        Throwable thrown = assertNoMarker(() -> consumer.consume(record(MARKER, "HoldRequested", holdRequestedJson(slotId))));
+
+        assertThat(thrown.getMessage()).doesNotContain(slotId.toString());
+    }
+
+    private static Throwable assertNoMarker(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
+        Throwable thrown = org.assertj.core.api.Assertions.catchThrowable(call);
+        assertThat(thrown).isInstanceOf(IllegalArgumentException.class).hasNoCause();
+        assertThat(thrown.getMessage()).doesNotContain(MARKER);
+        assertThat(thrown.toString()).doesNotContain(MARKER);
+        return thrown;
+    }
+
     // eventType만 다른 명령 JSON. Referral이 보내는 referralId도 포함한다
     private String commandJson(String eventType, UUID slotId) {
         return """
