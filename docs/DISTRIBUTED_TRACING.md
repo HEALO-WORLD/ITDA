@@ -110,6 +110,70 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 
 수정 전 코드에서는 위 경우를 검증하는 테스트 중 2건이 실패하고, 수정 후에는 통과하는 것을 확인했습니다.
 
+### 4.1 Feign 네트워크 오류 CLIENT span 보완 (Feign 13.6.1 → 13.13)
+
+**문제:** 연결 거부·연결 타임아웃·응답 타임아웃·연결 리셋처럼 Feign 호출이 `IOException`으로 끝나면 Feign CLIENT span이 Tempo에 없고 `http.client.requests` 지표도 남지 않았습니다. 응답 타임아웃은 상대 서비스가 `traceparent`를 이미 받은 뒤라, 상대의 SERVER span이 **존재하지 않는 부모**를 가리키는 조각이 됐습니다.
+
+**원인:** feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `client.execute()`를 `catch (FeignException ex)`로만 감쌌습니다. `IOException`은 이 catch를 지나쳐 `Observation.error()`·`stop()`이 불리지 않았고, `SynchronousMethodHandler`가 Observation 밖에서 `RetryableException`(status -1)으로 바꿉니다. HTTP 4xx·5xx는 `execute()`가 응답을 정상 반환한 뒤 디코더에서 `FeignException`이 되므로 영향이 없었습니다.
+
+**수정:** OpenFeign 공식 수정([PR #3407](https://github.com/OpenFeign/feign/pull/3407), 13.13에 처음 포함)을 씁니다. 모든 예외에서 `error()`를 부르고 `finally`에서 `stop()`하며, 호출 동안 `Observation.Scope`를 엽니다. slot·referral의 `build.gradle` `dependencyManagement`에서 **Feign 모듈 5개만** 13.13으로 고정했습니다(`feign-core`·`feign-micrometer`·`feign-slf4j`·`feign-form`·`feign-form-spring`). Spring Boot·Spring Cloud 버전과 다른 서비스는 바꾸지 않았습니다.
+
+| 검토한 방법 | 판단 |
+|---|---|
+| Spring Cloud 업그레이드 | 2025.1.x(spring-cloud-openfeign 5.0.x)는 최신 2025.1.5까지 13.6.1을 관리한다. 13.13 이상을 관리하는 2026.0(openfeign 5.1, Feign 13.17)은 Spring Boot 4.2 기반이라 범위 밖 |
+| `feign.version` BOM 속성 덮어쓰기 | 쓰지 않음. feign-bom 13.13의 부모 POM이 jackson-bom 2.22.0·junit-bom 6.1.0 등을 import해 **Jackson 2(2.21.7→2.22.0)·JUnit(6.0.3→6.1.0)·gson·error_prone까지 바뀌었다**([OpenFeign #3505](https://github.com/OpenFeign/feign/issues/3505)와 같은 현상) |
+| **Feign 모듈 개별 고정(채택)** | 공식 수정을 그대로 받고, Feign 외 버전은 바뀌지 않는다 |
+| Capability 하위 클래스로 직접 보완 | 동작은 같았으나 라이브러리 내부 로직을 복사해 유지해야 한다 |
+| AOP·별도 계측 | 기존 Capability와 span·지표가 중복될 위험 |
+
+**호환성 확인**
+
+- 의존성 비교(compile·runtime·testCompile·testRuntime classpath, 두 서비스): 바뀐 것은 Feign 5개(13.6.1→13.13)와 `feign-form-spring`의 직접 의존성 `commons-text`(1.13.0→1.15.0, 프로젝트 코드에서 쓰지 않음)뿐이다. 앱 이미지의 jar도 같은 결과(Jackson 2는 2.21.7 유지).
+- 바이너리 호환: spring-cloud-openfeign-core 5.0.4가 참조하는 Feign 클래스·메서드 118개를 13.13 jar에 대조. 찾지 못한 7개(상속 메서드, 선택 의존성인 hc5·http2 클라이언트)는 13.6.1에서도 똑같이 찾지 못하는 항목이라 새로 깨지는 참조는 없다.
+- 보안: 13.14~13.19 릴리스 노트에 보안 공지 없음(13.16의 CodeQL ReDoS·XSS 수정은 이 프로젝트가 쓰지 않는 모듈 대상). OSV 조회에서 13.13 모듈 5개와 commons-text 1.15.0 취약점 없음(2026-12-17 기준).
+- **위험:** Spring Cloud가 검증한 조합이 아니다. 13.6.1~13.13 사이 Feign 변경이 Spring Cloud OpenFeign 5.0.4와 충돌할 가능성은 회귀 테스트·전체 테스트·로컬 E2E로만 확인했다.
+
+**제거 조건:** Spring Cloud BOM이 Feign 13.13 이상을 관리하게 되면 두 `build.gradle`의 `dependencySet` 블록을 지우고, `FeignErrorTracing*Test`가 그대로 통과하는지 확인한다.
+
+**수정 전후(네트워크 오류 한 번)**
+
+| 항목 | 13.6.1 | 13.13 |
+|---|---|---|
+| Feign CLIENT span | 없음 | 1개, `ERROR`, `exception.type`(예: `java.net.SocketTimeoutException`), `http.status_code=CLIENT_ERROR` |
+| 상대가 받은 `traceparent` | 내보내지지 않은 span을 가리킴(응답 타임아웃 시 상대 span이 부모 없는 조각) | 실제 CLIENT span을 가리킴 |
+| `http.client.requests` | 기록 안 됨 | `error=<예외 클래스>`, `http_status_code=CLIENT_ERROR` 시계열로 1건 |
+| 호출 중 로그 MDC | 부모 span | Feign CLIENT span(예: LoadBalancer 경고 로그가 CLIENT span ID를 가짐) |
+| 업무 예외·응답 | `RetryableException`(status -1) → 각 서비스의 기존 변환 | 같음 |
+
+- 새 지표 시계열(`error≠none`)이 생긴다. 저장소의 대시보드·경보는 `http_client_requests`를 쓰지 않는다.
+- 예외 메시지·상태 설명은 Collector `transform/redact-exception`(§6.5)으로 `redacted`가 되고, `exception.type`만 남는다.
+
+**검증**
+
+- 회귀 테스트(로컬 전용 테스트 서버만 사용): referral `FeignErrorTracingIntegrationTest` 7개는 앱 전체 컨텍스트의 실제 `InstitutionClient`·LoadBalancer·타임아웃 설정으로 200·400·404·500·503 응답, 연결 거부, 응답 타임아웃, 연결 리셋, LoadBalancer 인스턴스 없음, 오류 다음 정상 요청을 확인한다. 시도당 CLIENT span 1개, 부모·Trace ID, 상대가 받은 `traceparent`, 호출 중 Observation scope, 호출 후 MDC·Observation 복원, 지표 1건(중복 없음)·태그, 예외 타입, readTimeout 2초를 본다. slot `FeignErrorTracingTest` 2개는 실제 Feign 설정으로 정상 호출과 연결 거부(업무 예외 `REFERENCE_SERVICE_UNAVAILABLE` 유지)를 본다.
+- 13.6.1로 되돌린 격리 사본에서 같은 테스트를 돌리면 referral 7개 모두, slot은 연결 거부 1개가 실패한다(네트워크 오류는 CLIENT span 0개, HTTP 응답·LoadBalancer 503은 호출 중 scope 없음). 13.13에서는 모두 통과한다.
+- 전체 테스트: slot 351개(건너뜀 1), referral 1,214개, 실패 0. Kafka 재시도·DLT 추적과 예외 정보 보호 테스트를 포함한다.
+- 연결 타임아웃(라우팅되지 않는 주소)은 환경마다 결과가 달라 자동 테스트에서 빼고 따로 실행했다: connectTimeout 1초에 끊기고 CLIENT span `ERROR`·`SocketTimeoutException`, 지표 1건.
+- 로컬 E2E(격리 Compose 프로젝트, 가상 데이터, referral → institution 호출):
+
+| 시나리오 | 응답 | Trace |
+|---|---|---|
+| 정상 예약 Saga | 201 → `CONFIRMED` | span 21개, 4개 서비스, 루트 1개, 부모 없는 span 0개(기존 구조와 같음) |
+| institution 일시 정지(응답 타임아웃) | 503 `INSTITUTION_SERVICE_UNAVAILABLE`, 2.08초 | CLIENT span `ERROR`·`SocketTimeoutException`(2,016ms). 재개 뒤 institution이 처리한 SERVER span이 이 CLIENT span의 자식으로 연결 |
+| institution 중지 직후(남은 인스턴스 정보로 접속) | 같은 503, 약 1.04초 | CLIENT span `ERROR`·`SocketTimeoutException`(connect timeout, 1,006ms), 자식 없음 |
+| 인스턴스 정보 갱신 뒤(LoadBalancer 인스턴스 없음) | 같은 503, 약 30ms | CLIENT span `UNSET`·`http.status_code=503`, 예외 이벤트 없음 |
+| institution 재시작 뒤 | 201 | span 21개, 4개 서비스 |
+
+  Prometheus `http_client_requests_seconds_count`: `SocketTimeoutException`/`CLIENT_ERROR` 5건, `503` 9건으로 보낸 요청 수와 같다. Tempo 원본 JSON에서 가상 마커·예외 메시지·스택트레이스·쿼리스트링 0건(`redacted`만 남음).
+
+**한계(바꾸지 않은 동작)**
+
+- HTTP 4xx·5xx 응답의 CLIENT span 상태는 `UNSET`이다(`http.status_code`로 구분). 13.13에서도 같다.
+- 디코더 단계의 `IOException`(응답 본문을 읽다 실패)은 span이 응답 코드로 끝난 뒤 생겨 오류로 기록되지 않는다.
+- LoadBalancer 인스턴스 없음은 예외가 아니라 503 응답이라 `UNSET`·503이다. 실제 503과는 상대 SERVER span이 없고 LoadBalancer 경고 로그가 있다는 점으로 구분한다.
+- 응답 전에 연결이 끊기면 JDK `HttpURLConnection`이 요청을 내부에서 한 번 더 보낸다(GET·POST 모두, Feign 버전과 무관한 기존 동작). CLIENT span은 Feign 시도 단위라 1개이고, 상대는 요청을 2번 받을 수 있다.
+- 운영(EC2) 환경은 검증하지 않았다.
+
 ## 5. DLT Consumer 계측 개선
 
 **문제:** DLT 전용 리스너 팩토리(`deadLetterListenerContainerFactory`)는 Boot 기본 팩토리가 아니라 직접 만든 팩토리라 `observation-enabled`가 적용되지 않았습니다. 실패 메시지가 DLT로 이동하는 데까지만 Trace에 보였고, **DLT 소비와 저장 구간은 보이지 않았습니다.**
@@ -386,6 +450,9 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 { span.messaging.destination.name = "equipment-events" }
 { span.messaging.source.name = "equipment-events" }
 
+# Feign 네트워크 오류(연결 거부·타임아웃 등). HTTP 4xx·5xx 응답은 UNSET이라 span.http.status_code로 따로 본다 (§4.1)
+{ kind = client && status = error && span.http.status_code = "CLIENT_ERROR" }
+
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
 ```
@@ -432,14 +499,14 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
-- feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡는다. 연결 거부 같은 `IOException`이 나면 Feign CLIENT span이 종료되지 않아 Trace에 남지 않는다. 이때도 호출한 서비스의 SERVER span(503)과 로그의 traceId로는 추적할 수 있다.
+- ~~feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡아 `IOException`이면 Feign CLIENT span이 남지 않는다~~ → slot·referral에서 Feign 13.13으로 고정해 해결(§4.1). HTTP 4xx·5xx span 상태(`UNSET`)와 디코더 단계 `IOException`은 그대로다.
 - 장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다(스케줄러가 새 루트를 연다).
 - 남은 유휴 Trace의 약 76%는 장비 중단 수명주기 tick이다(업무 스케줄러라 유지).
 
 - Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
 - Trace에서 업무 오류 종류(ErrorCode)는 보이지 않는다(§6.5). 필요하면 고정 값만 쓰는 span 속성 계측을 따로 검토한다.
 
-**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 연결 실패 span 보완, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 ## 12. 참고 자료
 
