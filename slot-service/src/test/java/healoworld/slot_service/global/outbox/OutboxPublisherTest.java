@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
@@ -499,6 +500,116 @@ class OutboxPublisherTest {
         assertThat(span.getParentSpanContext().isValid()).isFalse();   // 복원할 부모가 없으니 새 trace의 루트가 된다
         verify(outboxEventRepository).markPublished(event.getId(), FixedClockConfig.NOW);
         assertThat(Context.current()).isSameAs(Context.root());
+    }
+
+    // ---------- 종료 직전 발행 (SmartLifecycle) ----------
+
+    @Test
+    void 종료_단계는_스케줄러_정지_뒤_Eureka_등록_해제_앞이다() {
+        assertThat(outboxPublisher.getPhase())
+                .isLessThan(Integer.MAX_VALUE / 2)   // ThreadPoolTaskScheduler 기본 phase보다 늦게 멈춘다
+                .isGreaterThan(0);                   // Eureka 등록 해제(phase 0)보다 먼저 멈춘다
+    }
+
+    @Test
+    void 종료하면_남은_이벤트를_비어질_때까지_발행한다() {
+        List<OutboxEvent> full = outboxEvents(OutboxPublisher.BATCH_SIZE);
+        List<OutboxEvent> rest = outboxEvents(3);
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(full, rest);
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(success());
+        outboxPublisher.start();
+
+        outboxPublisher.stop();
+
+        verify(kafkaTemplate, times(OutboxPublisher.BATCH_SIZE + 3)).send(any(ProducerRecord.class));
+        rest.forEach(e -> verify(outboxEventRepository).markPublished(e.getId(), FixedClockConfig.NOW));
+        assertThat(outboxPublisher.isRunning()).isFalse();
+    }
+
+    @Test
+    void 종료_직전_발행은_한_회차_최대_묶음_수를_넘어도_계속_보낸다() {
+        // 꽉 찬 묶음이 MAX_BATCHES_PER_RUN번 이어진 뒤 마지막 1건
+        AtomicInteger reads = new AtomicInteger();
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenAnswer(invocation ->
+                outboxEvents(reads.incrementAndGet() <= OutboxPublisher.MAX_BATCHES_PER_RUN ? OutboxPublisher.BATCH_SIZE : 1));
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(success());
+
+        outboxPublisher.stop();
+
+        verify(outboxEventRepository, times(OutboxPublisher.MAX_BATCHES_PER_RUN + 1))
+                .findTop100ByPublishedAtIsNullOrderByCreatedAtAsc();
+    }
+
+    @Test
+    void 종료_직전_발행이_실패하면_멈추고_예외_없이_종료를_계속한다() {
+        List<OutboxEvent> events = outboxEvents(2);
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(events);
+        when(kafkaTemplate.send(any(ProducerRecord.class)))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("브로커 응답 없음")));
+
+        outboxPublisher.stop();
+
+        verify(outboxEventRepository, times(1)).findTop100ByPublishedAtIsNullOrderByCreatedAtAsc();
+        verify(outboxEventRepository).increaseRetryCount(events.get(0).getId(), FixedClockConfig.NOW);
+        verify(outboxEventRepository, never()).markPublished(any(), any());
+    }
+
+    @Test
+    void 종료_직전_발행에서_DB_예외가_나도_종료를_막지_않는다() {
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc())
+                .thenThrow(new RuntimeException("DB 연결 종료"));
+
+        outboxPublisher.stop();
+
+        verify(kafkaTemplate, never()).send(any(ProducerRecord.class));
+    }
+
+    @Test
+    void 종료_직전_발행은_ack가_오지_않으면_제한_시간에서_멈춘다() {
+        OutboxEvent event = outboxEvent("SlotHeld");
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc()).thenReturn(List.of(event));
+        when(kafkaTemplate.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());   // ack가 오지 않음
+        outboxPublisher.setShutdownFlushTimeoutMs(200);
+
+        long startedAt = System.nanoTime();
+        outboxPublisher.stop();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+        assertThat(elapsedMs).isLessThan(2_000);   // 평소 ack 대기(15초)가 아니라 종료 제한 시간 안에서 끝난다
+        verify(outboxEventRepository).increaseRetryCount(event.getId(), FixedClockConfig.NOW);
+        verify(outboxEventRepository, never()).markPublished(any(), any());
+    }
+
+    @Test
+    void 진행_중인_스케줄_회차가_끝난_뒤에_종료_직전_발행을_시작한다() throws Exception {
+        OutboxEvent first = outboxEvent("SlotHeld");
+        OutboxEvent second = outboxEvent("HoldExpired");
+        CompletableFuture<SendResult<String, String>> firstAck = new CompletableFuture<>();
+        CompletableFuture<Void> sending = new CompletableFuture<>();
+        when(outboxEventRepository.findTop100ByPublishedAtIsNullOrderByCreatedAtAsc())
+                .thenReturn(List.of(first), List.of(second));
+        when(kafkaTemplate.send(any(ProducerRecord.class)))
+                .thenAnswer(invocation -> {
+                    sending.complete(null);
+                    return firstAck;
+                })
+                .thenReturn(success());
+
+        // 스케줄 회차가 첫 이벤트의 ack를 기다리는 동안 종료를 시작한다
+        CompletableFuture<Void> scheduled = CompletableFuture.runAsync(outboxPublisher::publish);
+        sending.get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> stopping = CompletableFuture.runAsync(outboxPublisher::stop);
+
+        Thread.sleep(100);
+        assertThat(stopping).isNotDone();   // 회차가 끝날 때까지 기다린다 (같은 이벤트를 동시에 읽지 않는다)
+        verify(outboxEventRepository, times(1)).findTop100ByPublishedAtIsNullOrderByCreatedAtAsc();
+
+        firstAck.complete(null);
+        scheduled.get(5, TimeUnit.SECONDS);
+        stopping.get(5, TimeUnit.SECONDS);
+
+        verify(outboxEventRepository).markPublished(first.getId(), FixedClockConfig.NOW);
+        verify(outboxEventRepository).markPublished(second.getId(), FixedClockConfig.NOW);
     }
 
     private List<OutboxEvent> outboxEvents(int count) {
