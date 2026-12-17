@@ -146,6 +146,55 @@ class EquipmentAvailabilityDltTracingIntegrationTest extends PostgresContainerSu
         assertThat(header(dltRecord, KafkaHeaders.DLT_EXCEPTION_FQCN)).isNotNull();
     }
 
+    // 민감 정보 회귀 검증용 가상 마커 (실제 환자 정보 아님)
+    private static final String MARKER = "ITDA-VIRTUAL-MARKER-7f3c";
+
+    @Test
+    @DisplayName("민감 정보: 검증 전 입력(status)과 원본의 이전 예외 헤더에 넣은 마커가 span 오류 정보·DLT 헤더에 남지 않는다. DLT payload에는 원본 그대로 남는다")
+    void unvalidatedInputIsNotExposedInSpanOrDltHeaders() {
+        UUID equipmentId = UUID.randomUUID();
+        UUID eventId = UUID.randomUUID();
+        // 계약 검증은 통과하고 상태 값만 알 수 없는 값 → 상태 값 검사에서 IllegalArgumentException
+        Sent sent = send(equipmentId, eventId, payload(eventId, equipmentId, "UNKNOWN-" + MARKER), record -> {
+            // 다른 경로에서 DLT를 거쳐 다시 들어온 메시지처럼 예외 헤더를 같은 이름으로 2번씩 싣는다
+            for (int i = 0; i < 2; i++) {
+                for (String name : List.of(KafkaHeaders.DLT_EXCEPTION_MESSAGE, KafkaHeaders.DLT_EXCEPTION_STACKTRACE,
+                        KafkaHeaders.DLT_KEY_EXCEPTION_MESSAGE, KafkaHeaders.DLT_KEY_EXCEPTION_STACKTRACE)) {
+                    record.headers().add(name, (MARKER + " 이전 실패").getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        });
+
+        SpanData attempt = awaitSingleAttempt(sent);
+        awaitDltSend(sent);
+        awaitCommitted(sent.offset + 1);
+
+        assertError(attempt, IllegalArgumentException.class);
+        verify(equipmentAvailabilityService, never()).apply(any());
+        // 앱이 만드는 span 오류 정보(status description·exception 이벤트 속성)에 입력값이 없다
+        for (SpanData span : spansOf(sent.traceId)) {
+            assertThat(span.getStatus().getDescription()).as(span.getName() + " status").doesNotContain(MARKER);
+            span.getEvents().forEach(event -> event.getAttributes().forEach((key, value) ->
+                    assertThat(String.valueOf(value)).as(span.getName() + " " + key).doesNotContain(MARKER)));
+            span.getAttributes().forEach((key, value) ->
+                    assertThat(String.valueOf(value)).as(span.getName() + " " + key).doesNotContain(MARKER));
+        }
+
+        ConsumerRecord<String, String> dltRecord = readDlt(sent.eventId);
+        for (String name : List.of(KafkaHeaders.DLT_EXCEPTION_MESSAGE, KafkaHeaders.DLT_EXCEPTION_STACKTRACE,
+                KafkaHeaders.DLT_KEY_EXCEPTION_MESSAGE, KafkaHeaders.DLT_KEY_EXCEPTION_STACKTRACE)) {
+            assertThat(dltRecord.headers().headers(name)).as(name).isEmpty();
+        }
+        dltRecord.headers().forEach(header -> assertThat(new String(header.value(), StandardCharsets.UTF_8))
+                .as("DLT header " + header.key()).doesNotContain(MARKER));
+        assertThat(header(dltRecord, "x-failure-summary")).isEqualTo("IllegalArgumentException");
+        assertThat(header(dltRecord, KafkaHeaders.DLT_EXCEPTION_CAUSE_FQCN)).isEqualTo(IllegalArgumentException.class.getName());
+        assertThat(header(dltRecord, "traceparent")).isNotNull();
+        // DLT payload는 재처리용 원본이므로 마커가 그대로 있다 (보호 대상이 아니라 정상 동작)
+        assertThat(dltRecord.value()).contains(MARKER);
+        assertThat(dltRecord.key()).isEqualTo(equipmentId.toString());
+    }
+
     // ------------------------------------------------------------------ 검증 도우미
 
     private SpanData awaitSingleAttempt(Sent sent) {
@@ -268,6 +317,11 @@ class EquipmentAvailabilityDltTracingIntegrationTest extends PostgresContainerSu
     }
 
     private Sent send(UUID equipmentId, UUID headerEventId, String payload) {
+        return send(equipmentId, headerEventId, payload, record -> { });
+    }
+
+    private Sent send(UUID equipmentId, UUID headerEventId, String payload,
+                      java.util.function.Consumer<ProducerRecord<String, String>> customizer) {
         String traceId = randomHex(32);
         String parentSpanId = randomHex(16);
         sentTraceIds.add(traceId);
@@ -275,6 +329,7 @@ class EquipmentAvailabilityDltTracingIntegrationTest extends PostgresContainerSu
         record.headers().add("eventId", headerEventId.toString().getBytes(StandardCharsets.UTF_8));
         record.headers().add("eventType", EquipmentAvailabilityChangedEvent.TYPE.getBytes(StandardCharsets.UTF_8));
         record.headers().add("traceparent", ("00-" + traceId + "-" + parentSpanId + "-01").getBytes(StandardCharsets.UTF_8));
+        customizer.accept(record);
         try (KafkaProducer<String, String> producer = new KafkaProducer<>(Map.of(
                 ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
                 ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,

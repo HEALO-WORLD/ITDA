@@ -59,7 +59,7 @@ flowchart LR
     Apps -- "OTLP/HTTP :4318<br/>(SpanExportingPredicate로 인프라 span 제외)" --> COL
     subgraph COL["OpenTelemetry Collector 0.166.0"]
         direction LR
-        R[otlp receiver] --> ML[memory_limiter] --> TR["transform/redact-url<br/>(URL 쿼리 제거)"] --> B[batch] --> E[otlp_http]
+        R[otlp receiver] --> ML[memory_limiter] --> TR["transform/redact-url<br/>(URL 쿼리 제거)"] --> TX["transform/redact-exception<br/>(예외 메시지·스택 제거)"] --> B[batch] --> E[otlp_http]
     end
     E --> TEMPO[("Grafana Tempo 3.1.1<br/>보관 72h")]
     TEMPO --> GF[Grafana 13.2.4<br/>Tempo 데이터소스]
@@ -69,7 +69,7 @@ flowchart LR
 | 구성 요소 | 역할 | 설정 파일 |
 |---|---|---|
 | Micrometer Observation + Tracing(OTel bridge) | HTTP 서버·클라이언트, Feign, Kafka, `@Scheduled` 계측. 하나의 Observation이 **메트릭과 span을 함께** 만든다 | 각 서비스 `build.gradle`, `application.yml` |
-| OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
+| OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 예외 메시지·스택트레이스 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
 | Grafana Tempo | Trace 저장·조회(TraceQL). 블록 보관 72시간 | `docker/tempo/tempo.yml` |
 | Grafana | Tempo 데이터소스(uid `tempo`) | `docker/grafana/provisioning/datasources/datasource.yml` |
 
@@ -174,7 +174,7 @@ Collector 0.166.0 core 배포판에 `transform` processor(traces: Beta)가 포�
 
 **한계(2차 방어선이 막지 못하는 것):**
 
-- 위 키 이외의 속성, span 이름, span event·예외 메시지, resource 속성 안의 민감 정보
+- 위 키 이외의 속성, span 이름, resource 속성 안의 민감 정보 (예외 메시지·스택트레이스는 §6.5의 `transform/redact-exception`이 따로 처리한다)
 - 경로(path) 자체에 들어간 개인정보(현재 API는 ID만 path에 사용)
 - Collector를 거치지 않고 다른 경로로 전송되는 데이터, 로그(로그는 별도 점검 필요)
 - Feign 템플릿 URL의 쿼리 **이름**(`?role={role}`)도 함께 제거된다(값이 아니므로 정보 손실이 작아 규칙 단순화를 택함)
@@ -182,6 +182,79 @@ Collector 0.166.0 core 배포판에 `transform` processor(traces: Beta)가 포�
 ### 6.4 수정 전 데이터 처리
 
 수정 전에 생성된 **테스트 Trace(가상 환자명 포함)는 삭제하지 않았습니다.** Tempo 보관 정책(72시간)에 따라 만료됩니다. 수정 시점 이후 데이터만 TraceQL로 따로 조회해 검증했습니다(§9.2 예시).
+
+### 6.5 Kafka 예외 정보와 DLT 헤더
+
+**발견한 문제(Kafka 재시도 추적 검증 중, 가상 마커로 재현):** 소비 실패 span에 예외 메시지가 그대로 기록되었다.
+
+- Micrometer `OtelSpan.error()`는 `exception` 이벤트에 `exception.type`·`exception.message`·`exception.stacktrace`(cause 체인 메시지 포함)를 쓰고, **span 상태 설명(status message)에도 예외 메시지**를 쓴다.
+- 앱 예외 메시지에 검증 전 입력이 들어가 있었다: slot `SlotCommandConsumer`(필수 필드 누락 시 **메시지 본문 전체**, 키·slotId, eventType 헤더 값), referral `EquipmentDowntimeStartedConsumer`(eventType 헤더 값), referral `SlotResultConsumer`(`UUID.fromString` 실패 메시지의 eventId 헤더 값), institution `EquipmentAvailabilityConsumer`(`Enum.valueOf` 실패 메시지의 status 값).
+- 라이브러리 예외 메시지에도 입력이 들어간다: Jackson 파싱 오류(입력 토큰 최대 256자), DB 제약 위반(행 값), spring-messaging 예외의 `toString()`(실패 메시지의 payload·헤더, 스택트레이스 첫 줄에 나타남).
+- institution DLT 레코드에는 Spring Kafka 기본 헤더 `kafka_dlt-exception-message`·`kafka_dlt-exception-stacktrace`가 그대로 실렸다. slot·referral은 `excludeHeader(EX_MSG, EX_STACKTRACE)`로 새로 만들지는 않았지만, **원본 레코드에 이미 같은 이름의 헤더가 있으면 그대로 복사되어 남았다**(아래 근거).
+
+**1차 방어선 — 애플리케이션**
+
+| 위치 | 변경 |
+|---|---|
+| 컨슈머 4곳의 예외 메시지 | 입력값(본문·키·헤더 값)을 넣지 않는 고정 문구로 바꿨다. 예외 **유형은 그대로**(`IllegalArgumentException`)라 재시도 제외 분류와 DLT 이동은 바뀌지 않는다. `UUID.fromString`·`Enum.valueOf`는 미리 검사해 고정 문구의 같은 유형으로 던지고, 원래 예외를 cause로 잇지 않는다(cause 메시지도 스택트레이스에 남기 때문) |
+| DLT 헤더(3개 서비스 공통) | `SanitizingDeadLetterPublishingRecoverer`: `excludeHeader(EX_MSG, EX_STACKTRACE)`로 이번 실패의 헤더를 만들지 않고, `createProducerRecord`에서 값·키 예외의 메시지·스택트레이스 헤더 4종을 **같은 이름 전부(중복 포함)** 지운다 |
+| 실패 요약 `x-failure-summary` | institution에도 추가했다(slot·referral과 같은 형식). 업무 예외는 `BaseException errorCode=<코드> message=<ErrorCode 고정 문구>`, 그 외는 가장 안쪽 원인의 클래스 이름(+SQLState)만 쓴다. `SingleRecordHeader`로 원본에 같은 이름 헤더가 있어도 1개로 덮어쓴다 |
+
+DLT 헤더를 `createProducerRecord`에서 지운 근거(spring-kafka 4.1.2 소스):
+
+- `DeadLetterPublishingRecoverer.accept()`는 원본 헤더를 복사(`new RecordHeaders(record.headers().toArray())`)한 뒤 DLT 헤더를 더하고 `createProducerRecord(record, tp, headers, ...)`를 호출한다. 이 메서드는 Javadoc에서 "Subclasses can override this method to customize the producer record"로 안내하는 확장 지점이고, 모든 헤더(예외 헤더·원본 위치 헤더·`headersFunction`)가 정해진 **마지막 단계**다.
+- `DeadLetterRecordManager.appendOrReplace()`는 `whichHeaders`에 포함된 헤더만 기존 값을 지우고(`stripPreviousExceptionHeaders`) 새로 쓴다. `excludeHeader`로 뺀 헤더는 아무 일도 하지 않으므로 **원본에서 복사된 값이 남는다.**
+- 대안 `setExceptionHeadersCreator`도 복사된 헤더를 받으므로 지울 수는 있다. 다만 "기본 헤더를 모두 대신한다"는 계약이라 예외 클래스(FQCN)·원인 클래스 헤더를 직접 다시 만들어야 하고, `headersFunction`이 나중에 더하는 헤더는 거치지 않는다. 기본 동작을 그대로 쓰고 마지막에 지우는 방식을 택했다.
+- 재시도 횟수·백오프·재시도 제외 예외·DLT 대상 토픽과 파티션·전송 방식·ACK는 바꾸지 않았다(기존 정책 테스트 그대로 통과).
+
+| DLT 헤더 | 처리 |
+|---|---|
+| `kafka_dlt-exception-message`, `kafka_dlt-exception-stacktrace`, `kafka_dlt-key-exception-message`, `kafka_dlt-key-exception-stacktrace` | 만들지 않고, 원본에 있던 값도 모두 삭제 |
+| `kafka_dlt-exception-fqcn`, `kafka_dlt-exception-cause-fqcn`, `kafka_dlt-original-*`(topic·partition·offset·timestamp·consumer group) | 유지 |
+| 원본 헤더 `eventId`, `eventType`, `traceparent` | 유지 (DLT 저장·재처리, DLT 소비 span 연결) |
+| `x-failure-summary` | 이번 실패의 요약 1개로 덮어씀 |
+| 원본 key·payload | **그대로** (재처리 데이터) |
+
+**2차 방어선 — Collector `transform/redact-exception`**
+
+| 대상 | 처리 |
+|---|---|
+| span event 속성 `exception.message` | 값이 있으면 고정 문구 `redacted` |
+| span event 속성 `exception.stacktrace` | 삭제 |
+| span 상태 설명(`status.message`) | 값이 있으면 `redacted`. 상태 코드(ERROR)는 유지 |
+| span 속성 `exception.message`·`exception.stacktrace` | 삭제(현재 계측은 쓰지 않지만 다른 계측이 쓸 수 있다) |
+| 유지 | `exception.type`, 이벤트 이름·시각, 상태 코드, Trace·Span ID, 부모·자식 관계, 시작·종료 시각, 그 밖의 속성 |
+
+- **업무 예외(`BaseException`)도 같은 규칙을 적용한다.** 현재 `BaseException`은 ErrorCode의 고정 문구만 메시지로 쓰지만, 클래스 이름만으로 앞으로도 메시지가 안전하다고 보장할 수 없다. 그래서 Trace에서는 업무 오류의 종류(ErrorCode)를 볼 수 없다. Kafka 실패는 DLT의 `x-failure-summary`와 DLT 저장 테이블(`failure_summary`), HTTP 오류는 응답 상태 코드와 서비스 로그로 확인한다. ErrorCode를 span 속성으로 남기려면 별도 계측이 필요해 이번 범위에서 제외했다.
+- 조건은 값이 있는지만 본다. `exception.type`이 없거나 nil이어도, 한 span에 exception 이벤트가 여러 개여도, exception 이벤트 없이 ERROR 상태만 있어도 같은 규칙이 적용된다.
+- span 구문과 span event 구문은 실행 단위(context)가 달라 다른 묶음으로 나눴다. `error_mode: propagate`(fail-closed), 파이프라인 순서 `memory_limiter → transform/redact-url → transform/redact-exception → batch`.
+- **HTTP·Feign span에도 적용된다.** 예외로 끝난 HTTP 서버 span과 Feign 클라이언트 span의 상태 설명·예외 메시지가 `redacted`가 된다(예: Feign의 `Read timed out executing GET http://...`의 URL). HTTP 상태 코드·`http.url`·`exception.type`은 남는다.
+
+**보호 범위와 한계(과장하지 않기 위해 명시)**
+
+| 구간·데이터 | 이번 변경 후 |
+|---|---|
+| 앱 컨슈머 4곳이 만드는 예외 메시지 | 입력값 없음(앱에서 제거) |
+| 라이브러리 예외 메시지·스택트레이스(Jackson, DB, spring-messaging 등) | **앱에서는 그대로 만들어진다.** Collector가 Tempo 저장 전에 지운다 |
+| 앱 → Collector 전송 구간 | 라이브러리 예외 메시지는 원문 그대로 OTLP/HTTP(평문, Docker 내부 네트워크·loopback)로 Collector까지 간다. Collector 메모리에서만 처리되고 저장되지 않는다 |
+| Collector를 거치지 않는 경로 | 보호하지 않는다(현재 Trace 전송 경로는 Collector 하나) |
+| DLT 헤더 | 예외 메시지·스택트레이스 헤더 4종 제거(기존 값·중복 포함) |
+| DLT 원본 payload·key, DLT 저장 테이블의 payload | **그대로 남는다.** 재처리에 필요한 원본이라 의도된 동작이다. 접근 통제는 Kafka·DB 권한으로 한다 |
+| 로그 | **이번 범위 밖.** Spring Kafka `DefaultErrorHandler`·`DeadLetterPublishingRecoverer`의 자체 로그는 예외 스택을, Boot 기본 `LoggingProducerListener`는 전송 실패 시 key·payload 일부를 남길 수 있다(후속 이슈) |
+| 이미 Tempo에 저장된 Trace | 바꾸지 않는다(§6.4와 같이 72시간 보관 후 만료) |
+| 진단 정보 | 예외 메시지·스택트레이스가 Trace에서 사라진다. 실패 위치는 서비스 로그(traceId로 검색), DLT 이동 로그의 메시지 없는 스택(slot·referral `FailureLoggingRetryListener`), `exception.type`으로 찾는다 |
+| fail-closed | 구문 실행 오류가 나면 그 데이터 묶음 전체가 Tempo로 가지 않는다(Trace 유실). 고정 문자열 대입·키 삭제만 써서 정상 상황에서는 오류가 나지 않는다 |
+
+**검증**
+
+- 단위 테스트: 컨슈머 예외 메시지·cause에 입력 마커가 없다(slot 3건, referral 2건). DLT 헤더: 원본에 2번씩 넣은 예외 헤더 4종·실패 요약에 마커를 넣어도 DLT 레코드에는 예외 헤더 0개, 요약 1개, 마커 0건이고, FQCN·원인 FQCN·원본 위치·`traceparent`·`eventId`·key·payload는 유지된다(3개 서비스). 수정 전 코드로 되돌리면 이 테스트들이 실패하는 것을 확인했다.
+- 통합 테스트(Testcontainers Kafka·Postgres, 실제 `@KafkaListener` 경로): slot·institution에서 본문·상태 값·이전 예외 헤더에 마커를 넣어 DLT로 보냈을 때, 그 Trace의 모든 span(시도·DLT send·DLT process)의 상태 설명·속성·이벤트 속성과 DLT 헤더, DLT 저장 요약에 마커가 없다. DLT payload에는 마커가 그대로 있다(정상).
+- Collector: `validate` 통과. 실제 설정 파일로 띄운 임시 Collector → 임시 Tempo에 가상 마커 31개를 넣은 span 10개(ERROR+exception, BaseException, `exception.type` 없음·nil, exception 이벤트 2개+일반 이벤트, 이벤트 없는 ERROR, span 속성 exception.*, Feign 형태의 HTTP 오류, 정상 span, URL 쿼리)를 보내 Tempo 원본 JSON 전체에서 마커 0건. Trace·Span·부모 ID·시각·상태 코드·`exception.type`·일반 이벤트 유지, URL 쿼리 제거(redact-url 회귀 없음).
+- 로컬 전체 실행(앱 4개 + Kafka + Postgres + Collector + Tempo, 기존 로컬 데이터와 분리한 별도 compose 프로젝트, 가상 데이터): 가상 마커를 넣은 실패 메시지 5종(slot 필수 필드 누락+이전 예외 헤더 중복, slot JSON 파싱 오류, referral eventId 형식 오류, referral eventType 헤더 누락(spring-messaging 예외), institution 알 수 없는 상태 값)과 정상 예약 Saga를 실행했다.
+  - Tempo 원본 Trace JSON 8건 전체에서 마커 0건, `stacktrace` 문자열 0건. ERROR span의 상태 설명·`exception.message`는 `redacted`, `exception.type`은 원래 클래스(Jackson·spring-messaging 포함) 유지.
+  - 정상 예약 Saga: `CONFIRMED`, span 21개, 4개 서비스, 루트 1개(§8.2와 같음), ERROR span 0개.
+  - DLT 토픽 5건: 예외 메시지·스택트레이스 헤더 0개, `x-failure-summary` 1개(클래스 이름), FQCN·원인 FQCN·`traceparent` 유지, payload에는 마커가 그대로 있음(정상). referral eventId 형식 오류 건은 **입력 자체가 `eventId` 헤더였으므로 DLT의 원본 `eventId` 헤더에 마커가 남는다**(원본 헤더는 재처리를 위해 그대로 복사하는 설계, 보호 대상 아님).
+  - DLT 저장 테이블(slot·referral) 4건: `failure_summary`는 클래스 이름만, payload에는 마커가 그대로 있다. 모든 컨슈머 그룹 lag 0(DLT 이동 후 커밋).
 
 ## 7. 불필요한 Trace 수집 개선
 
@@ -363,7 +436,10 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - 장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다(스케줄러가 새 루트를 연다).
 - 남은 유휴 Trace의 약 76%는 장비 중단 수명주기 tick이다(업무 스케줄러라 유지).
 
-**후속 개선 후보:** 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 연결 실패 span 보완, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+- Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
+- Trace에서 업무 오류 종류(ErrorCode)는 보이지 않는다(§6.5). 필요하면 고정 값만 쓰는 span 속성 계측을 따로 검토한다.
+
+**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 연결 실패 span 보완, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 ## 12. 참고 자료
 
