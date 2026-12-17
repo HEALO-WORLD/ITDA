@@ -31,11 +31,11 @@ import java.util.concurrent.locks.ReentrantLock;
 public class OutboxPublisher implements SmartLifecycle {
 
     private static final long SEND_TIMEOUT_SECONDS = 15;   // Kafka 응답 대기 시간
-    static final int BATCH_SIZE = 100;   // 한 회차에 보내는 최대 묶음 수 (findTop100과 같게)
+    static final int BATCH_SIZE = 100;   // 한 묶음에 읽는 최대 이벤트 수 (findTop100과 같게)
 
+    // 한 회차에 보내는 최대 묶음 수
     // 스케줄러 스레드가 1개라 이벤트가 계속 쌓여도 다른 스케줄 작업(HOLD 만료 등)이 밀리지 않게 제한한다
     static final int MAX_BATCHES_PER_RUN = 10;
-
 
     // 종료 단계(phase)는 큰 값부터 멈춘다: Kafka 리스너(MAX-100) → 웹 서버(MAX-1024, MAX-2048)
     //   → 스케줄러(MAX/2) → [여기] → Eureka 등록 해제(0)
@@ -203,7 +203,7 @@ public class OutboxPublisher implements SmartLifecycle {
         return traceParent == null ? Map.of() : Map.of(OutboxTraceListener.TRACEPARENT, traceParent);
     }
 
-    // ack(acks=all)를 기다리지 않고 보낸다. 보내는 순간 난 예외도 실패한 future로 돌려 acke 실패와 같은 경로로 처리한다
+    // ack(acks=all)를 기다리지 않고 보낸다. 보내는 순간 난 예외도 실패한 future로 돌려 ack 실패와 같은 경로로 처리한다
     private CompletableFuture<?> send(OutboxEvent event) {
         try {
             return kafkaTemplate.send(toRecord(event));
