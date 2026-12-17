@@ -34,7 +34,8 @@ public class EquipmentDowntimeStartedConsumer {
         String eventType = new String(header.value(), StandardCharsets.UTF_8);
 
         if (!EquipmentDowntimeStartedEvent.TYPE.equals(eventType)) {
-            throw new IllegalArgumentException("지원하지 않는 이벤트 유형: " + eventType);
+            // 검증되지 않은 헤더 값은 예외 메시지에 넣지 않는다 (예외 메시지는 span 오류 정보·로그로 그대로 나간다)
+            throw new IllegalArgumentException("지원하지 않는 이벤트 유형입니다.");
         }
 
         // 2. JSON -> Event 객체 변환

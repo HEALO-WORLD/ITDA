@@ -95,13 +95,16 @@ public class OutboxPublisher {
     // 저장 시점의 trace를 부모로 span을 열어, 발행 메시지가 원래 요청과 같은 traceId를 갖게 한다
     // span은 보내는 동안만 현재 범위로 두고, ack가 오면(성공·실패) 닫는다
     private CompletableFuture<?> sendInOriginalTrace(OutboxEvent event) {
-        if (event.getTraceParent() == null) {
-            return send(event);
+        Span span;
+        // 부모를 정하는 동안 현재 span(스케줄러 실행 span "task outboxPublisher.publish")을 비운다.
+        // 비우지 않으면 traceparent가 없거나 형식이 잘못된 경우 propagator가 현재 span을 부모로 삼는데,
+        // 그 스케줄러 span은 Tempo로 보내지 않으므로(InfrastructureSpanExportingPredicate) 발행 span이 부모 없는 조각이 된다.
+        // 비운 상태에서는 저장된 traceparent가 유효하면 그 trace를 잇고, 없거나 잘못됐으면 새 trace의 루트가 된다.
+        try (Tracer.SpanInScope ignored = tracer.withSpan(null)) {
+            span = propagator.extract(traceParentCarrier(event), Map::get)
+                    .name("outbox publish")
+                    .start();
         }
-
-        Span span = propagator.extract(Map.of(OutboxTraceListener.TRACEPARENT, event.getTraceParent()), Map::get)
-                .name("outbox publish")
-                .start();
         CompletableFuture<?> ack;
         try (Tracer.SpanInScope ignored = tracer.withSpan(span)) {
             ack = send(event);
@@ -112,6 +115,11 @@ public class OutboxPublisher {
             }
             span.end();
         });
+    }
+
+    private static Map<String, String> traceParentCarrier(OutboxEvent event) {
+        String traceParent = event.getTraceParent();
+        return traceParent == null ? Map.of() : Map.of(OutboxTraceListener.TRACEPARENT, traceParent);
     }
 
     // ack(acks=all)를 기다리지 않고 보낸다. 보내는 순간 예외가 나도 실패한 future로 돌려 같은 경로로 처리한다

@@ -1,13 +1,33 @@
 apiVersion: 1
-# 예전 볼륨의 Prometheus 데이터소스는 uid가 자동 생성돼 있어, 지우고 고정 uid(prometheus)로 다시 만든다
-# (지우지 않으면 같은 이름·다른 uid라 "data source not found"로 Grafana가 시작하지 못한다)
+
+# 예전 볼륨의 Prometheus 데이터소스는 uid가 자동 생성돼 있어,
+# 지우고 고정 uid(prometheus)로 다시 만든다.
 deleteDatasources:
   - name: Prometheus
     orgId: 1
+
 datasources:
   - name: Prometheus
-    uid: prometheus   # 경고 규칙(alerting/rules.yml)이 datasourceUid로 참조한다
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
+
+  # 분산 추적 데이터(Trace) 조회를 위한 Tempo 데이터소스
+  - name: Tempo
+
+    # 향후 Loki 및 다른 데이터소스와 연동할 때
+    # 일관된 참조가 가능하도록 고정 UID를 사용한다.
+    uid: tempo
+    type: tempo
+
+    # 브라우저가 아닌 Grafana 서버를 통해 Tempo에 접근한다.
+    access: proxy
+
+    # Docker Compose 내부 네트워크를 통해 Tempo의 조회 API에 접근한다.
+    # Trace 수신 포트(4317, 4318)가 아닌 HTTP 조회 포트(3200)를 사용한다.
+    url: http://tempo:3200
+
+    # 기존 Prometheus를 기본 데이터소스로 유지한다.
+    isDefault: false
