@@ -67,4 +67,21 @@ dependencyManagement {
 	imports {
 		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
 	}
+	// [Feign 버전 오버라이드] 네트워크 오류(ConnectException·SocketTimeoutException 등 IOException) 때 Feign CLIENT span과
+	// http.client.requests 지표가 남지 않는 문제를 고친다. feign-micrometer 13.6.1의 MicrometerObservationCapability는
+	// FeignException만 잡아 IOException이면 Observation을 끝내지 않는다. 13.13부터 모든 예외에서 error·stop을 부르고
+	// 호출 동안 Observation scope를 연다 (OpenFeign PR #3407, https://github.com/OpenFeign/feign/pull/3407)
+	// Spring Cloud 2025.1.x BOM(spring-cloud-openfeign 5.0.x)은 아직 13.6.1을 관리하므로 고친 버전을 여기서 직접 지정한다
+	// feign.version 속성을 덮어쓰면 feign-bom 13.13의 부모 POM이 Jackson 2·JUnit BOM까지 바꾸므로, Feign 모듈 다섯 개만 고정한다
+	// Spring Cloud가 검증한 조합이 아니어서 회귀 테스트(FeignErrorTracing*Test)로 확인한다
+	// 제거 조건: Spring Cloud BOM이 13.13 이상을 관리하고 회귀 테스트가 통과하면 이 블록을 지운다
+	dependencies {
+		dependencySet(group: 'io.github.openfeign', version: '13.13') {
+			entry 'feign-core'
+			entry 'feign-micrometer'
+			entry 'feign-slf4j'
+			entry 'feign-form'
+			entry 'feign-form-spring'
+		}
+	}
 }
