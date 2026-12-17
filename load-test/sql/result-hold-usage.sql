@@ -84,3 +84,23 @@ WHERE s.equipment_id = 'f0000000-0000-0000-0000-00000000e001'
   AND h.reason = 'HOLD'
 ORDER BY h.changed_at
 LIMIT 20;
+
+-- 5) 찜이 가장 길게 끊긴 시간 (③ 재배포 시나리오의 멈춤 시간)
+--    서비스가 꺼져 있는 동안에는 새 HOLD가 생기지 않는다. 연속된 HOLD 사이 간격 중 가장 긴 것이 멈춘 시간이다
+--    멈추기 직전에 HOLD된 예약은 확정 쪽지를 이 시간만큼 기다린다 (최악의 경우)
+--    평소 간격은 1/RATE초(초당 2건이면 0.5초) 안팎이다. ①·② 결과에서는 참고만 한다
+WITH h AS (
+    SELECT h.changed_at,
+           h.changed_at - lag(h.changed_at) OVER (ORDER BY h.changed_at) AS gap
+    FROM p_slot_status_histories h
+    JOIN p_slots s ON s.id = h.slot_id
+    WHERE s.equipment_id = 'f0000000-0000-0000-0000-00000000e001'
+      AND s.id::text >= 'f1000000-0000-0000-0000-0000000003e8'
+      AND h.reason = 'HOLD'
+)
+SELECT changed_at - gap                          AS stop_from,
+       changed_at                                AS resumed_at,
+       round(extract(epoch FROM gap)::numeric, 1) AS stopped_s
+FROM h
+ORDER BY gap DESC NULLS LAST
+LIMIT 1;

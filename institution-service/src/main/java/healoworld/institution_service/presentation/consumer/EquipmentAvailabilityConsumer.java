@@ -32,7 +32,20 @@ public class EquipmentAvailabilityConsumer {
                 || !event.eventId().toString().equals(new String(idHeader.value(), StandardCharsets.UTF_8))) {
             throw new IllegalArgumentException("장비 운영 상태 이벤트 계약 위반");
         }
-        EquipmentStatus.valueOf(event.status());
+        // Enum.valueOf는 실패 시 입력값을 예외 메시지에 넣는다 ("No enum constant ...<입력값>")
+        // 입력값이 span 오류 정보·로그·DLT로 나가지 않게 고정 문구의 같은 예외 유형(재시도 제외)으로 거른다
+        if (!isKnownStatus(event.status())) {
+            throw new IllegalArgumentException("장비 운영 상태 값이 올바르지 않습니다.");
+        }
         service.apply(event);
+    }
+
+    private static boolean isKnownStatus(String status) {
+        for (EquipmentStatus candidate : EquipmentStatus.values()) {
+            if (candidate.name().equals(status)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -1,5 +1,7 @@
 -- 로컬 개발용 테스트 데이터. UUID는 노션 '인증 헤더 규약'과 동일.
--- 비밀번호는 모두 공개 테스트 값 Test1234! (BCrypt). 운영 계정 아님. 끄려면 .env SEED_ENABLED=never
+-- local 프로필에서만 Flyway 마이그레이션이 끝난 뒤 LocalSeedConfig가 실행한다 (Flyway 이력에 남지 않음). 다른 프로필에서는 실행되지 않는다
+-- ON CONFLICT (id) DO NOTHING: 기동할 때마다 실행되지만 이미 있는 행은 건너뛰고 바꾸지 않는다. 바꾼 값을 반영하려면 institution_db를 재생성한다
+-- 비밀번호는 모두 공개 테스트 값 Test1234! (BCrypt). 운영 계정 아님.
 -- 요양기관기호·주소는 테스트용 가상 값 (운영사는 요양기관기호 없음)
 
 -- p_institutions

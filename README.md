@@ -223,6 +223,7 @@ Kafka 이벤트 처리, Saga 보상 및 장애 복구 과정을 포함한 상세
 | 장애 복구 및 데이터 정합성 | 재시도, DLT, 예약 상태 점검 및 재처리                      |
 | 장비 장애 대응             | 장애 영향 예약 식별, 재조정 및 기한 만료 처리              |
 | 인증 및 접근 제어          | Gateway JWT 검증, 역할별 접근 제어 및 서비스별 소유권 검증 |
+| 분산 추적                  | OpenTelemetry·Grafana Tempo 기반 HTTP·Feign·Kafka·Outbox Trace 연결 ([상세](docs/DISTRIBUTED_TRACING.md)) |
 
 ### 4.4 ERD
 
@@ -252,7 +253,8 @@ ITDA/
 ├── referral-service/           # 검사 의뢰, 예약, 검사 및 후속 처리
 ├── docs/
 │   ├── SCENARIOS.md            # 정상·장애·복구 업무 시나리오
-│   └── PERFORMANCE_TEST.md     # 부하 테스트 및 성능·동시성 검증
+│   ├── PERFORMANCE_TEST.md     # 부하 테스트 및 성능·동시성 검증
+│   └── DISTRIBUTED_TRACING.md  # OpenTelemetry·Tempo 분산 추적 구성 및 검증
 ├── images/
 │   ├── readme/                 # 시스템 구성도·인프라 구성도·ERD
 │   └── performance/            # Grafana 및 성능 테스트 결과 이미지
@@ -311,7 +313,7 @@ Copy-Item .env.example .env
 | `JWT_SECRET`                                   | JWT 서명·검증               | 개발·운영 환경마다 별도 관리               |
 | `GRAFANA_ADMIN_PASSWORD`                       | Grafana 관리자 로그인       | 기본/빈 비밀번호 사용 금지                 |
 | `SWAGGER_ENABLED`                              | Gateway 통합 Swagger 활성화 | 기본 `false`; 로컬에서만 선택적으로 `true` |
-| `SEED_ENABLED`                                 | 개발용 데이터 초기화        | 기본 `never`; 실서비스에서는 활성화 금지   |
+| `INSTITUTION_PROFILES_ACTIVE`                  | institution 프로필(Compose) | `local`이면 개발용 데이터 삽입; 실서비스에서는 설정 금지 |
 | `DEV_TOKEN_ENABLED`                            | 개발용 임시 토큰 API        | 기본 `false`; 실서비스에서는 활성화 금지   |
 | `INCIDENT_PROCESSING_SCHEDULER_ENABLED`        | 장애 후속 처리 스케줄러     | 앱 Compose에서 `true` 설정                 |
 | `RESERVATION_RECONCILIATION_SCHEDULER_ENABLED` | 예약 정합성 점검            | 앱 Compose에서 `true` 설정                 |
