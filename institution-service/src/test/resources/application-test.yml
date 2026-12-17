@@ -5,12 +5,8 @@ spring:
     # 상속을 빠뜨린 테스트가 개발 DB(institution_db)에 붙지 않도록 테스트 DB 주소를 남겨 둔다
     url: jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/institution_test_db
   jpa:
-    hibernate:
-      ddl-auto: create-drop
     show-sql: false
-  sql:
-    init:
-      mode: never          # 테스트에서는 시드를 넣지 않는다 (.env의 SEED_ENABLED와 무관하게)
+  # Flyway 설정은 main을 그대로 쓴다. 시드(LocalSeedConfig)는 local 프로필에서만 동작하므로 테스트에는 들어가지 않는다
   kafka:
     listener:
       auto-startup: false

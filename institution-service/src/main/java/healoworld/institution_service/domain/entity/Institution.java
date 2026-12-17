@@ -12,7 +12,8 @@ import lombok.NoArgsConstructor;
 import java.util.UUID;
 
 @Entity
-@Table(name = "p_institutions")
+@Table(name = "p_institutions",
+        uniqueConstraints = @UniqueConstraint(name = "uk_institutions_care_institution_code", columnNames = "care_institution_code"))   // 이름은 Flyway V3와 같게
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class Institution extends BaseEntity {
@@ -38,7 +39,7 @@ public class Institution extends BaseEntity {
     @Column(nullable = false)
     private boolean active;
 
-    @Column(unique = true, length = 8)
+    @Column(length = 8)
     private String careInstitutionCode;   // 요양기관기호, PLATFORM은 null
 
     public static Institution create(String name, InstitutionType type, String address, String careInstitutionCode) {
