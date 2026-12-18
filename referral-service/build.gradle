@@ -25,12 +25,16 @@ dependencies {
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0'
 	implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
-	implementation 'org.springframework.boot:spring-boot-micrometer-tracing-brave'
-	implementation 'io.micrometer:micrometer-tracing-bridge-brave'
+	// Micrometer Tracing을 OpenTelemetry 구현체로 연결하고 OTLP로 Collector에 Trace를 보낸다 (Brave 대체)
+	// Brave를 함께 두면 Tracer 구현체가 두 개가 되므로 Brave 의존성은 두지 않는다
+	implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 	implementation 'org.springframework.boot:spring-boot-starter-kafka'
 	implementation 'org.springframework.cloud:spring-cloud-starter-openfeign'
 	implementation 'io.github.resilience4j:resilience4j-circuitbreaker:2.3.0'
 	implementation 'io.github.resilience4j:resilience4j-micrometer:2.3.0'
+	// Feign 호출을 Micrometer Observation으로 감싸 CLIENT span을 만들고 traceparent 헤더를 전파한다
+	// spring-cloud-openfeign은 이 모듈(MicrometerObservationCapability)이 있을 때만 연동을 켠다. 없으면 referral → institution·slot 호출이 별도 trace로 끊긴다
+	implementation 'io.github.openfeign:feign-micrometer'
 	runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
 	compileOnly 'org.projectlombok:lombok'
 	runtimeOnly 'org.postgresql:postgresql'

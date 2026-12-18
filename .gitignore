@@ -14,6 +14,10 @@
 
 # 테스트 및 성능 문서
 !/docs/PERFORMANCE_TEST.md
+!/docs/HOLD_DURATION_TEST.md
+
+# 분산 추적 문서
+!/docs/DISTRIBUTED_TRACING.md
 
 ### 환경변수 (비밀번호) ###
 .env

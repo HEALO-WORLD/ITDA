@@ -12,7 +12,8 @@ import lombok.NoArgsConstructor;
 import java.util.UUID;
 
 @Entity
-@Table(name = "p_users")
+@Table(name = "p_users",
+        uniqueConstraints = @UniqueConstraint(name = "uk_users_login_id", columnNames = "login_id"))   // 이름은 Flyway V3와 같게
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class User extends BaseEntity {
@@ -20,7 +21,7 @@ public class User extends BaseEntity {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    @Column(nullable = false, unique = true)
+    @Column(nullable = false)
     private String loginId;
 
     @Column(nullable = false, length = 100)

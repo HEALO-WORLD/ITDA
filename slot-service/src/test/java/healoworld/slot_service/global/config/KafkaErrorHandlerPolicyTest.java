@@ -123,6 +123,67 @@ class KafkaErrorHandlerPolicyTest {
                 .isEqualTo("BaseException errorCode=SLOT_NOT_FOUND message=슬롯을 찾을 수 없습니다.");
     }
 
+    // 민감 정보 회귀 검증용 가상 마커. 실제 환자 정보가 아니다
+    private static final String MARKER = "ITDA-VIRTUAL-MARKER-7f3c";
+
+    @Test
+    @DisplayName("DLT 헤더: 원본에 이미 있던 예외 메시지·스택트레이스 헤더(값·키, 중복 포함)를 모두 지우고, 실패 요약은 1개로 덮어쓴다")
+    void preExistingSensitiveExceptionHeadersAreRemoved() {
+        givenDltSendSucceeds();
+        ConsumerRecord<String, String> record = record();
+        String traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        record.headers().add("traceparent", traceparent.getBytes(StandardCharsets.UTF_8));
+        // 다른 경로에서 DLT를 거쳐 다시 들어온 메시지처럼 예외 헤더를 같은 이름으로 2번씩 싣는다
+        for (int i = 0; i < 2; i++) {
+            for (String name : SanitizingDeadLetterPublishingRecoverer.SENSITIVE_EXCEPTION_HEADERS) {
+                record.headers().add(name, (MARKER + " 이전 실패 " + i).getBytes(StandardCharsets.UTF_8));
+            }
+            record.headers().add(KafkaConfig.FAILURE_SUMMARY_HEADER, (MARKER + " 이전 요약").getBytes(StandardCharsets.UTF_8));
+        }
+
+        errorHandler.handleOne(listenerFailure(new IllegalArgumentException("형식 오류 " + MARKER)), record, consumer, container);
+
+        ProducerRecord<String, String> dlt = sentToDlt();
+        for (String name : List.of(KafkaHeaders.DLT_EXCEPTION_MESSAGE, KafkaHeaders.DLT_EXCEPTION_STACKTRACE,
+                KafkaHeaders.DLT_KEY_EXCEPTION_MESSAGE, KafkaHeaders.DLT_KEY_EXCEPTION_STACKTRACE)) {
+            assertThat(dlt.headers().headers(name)).as(name).isEmpty();
+        }
+        assertThat(dlt.headers().headers(KafkaConfig.FAILURE_SUMMARY_HEADER)).hasSize(1);
+        assertThat(headerValue(dlt, KafkaConfig.FAILURE_SUMMARY_HEADER)).isEqualTo("IllegalArgumentException");
+        // 진단·재처리에 필요한 헤더는 남는다
+        assertThat(headerValue(dlt, KafkaHeaders.DLT_EXCEPTION_FQCN)).isEqualTo(ListenerExecutionFailedException.class.getName());
+        assertThat(headerValue(dlt, KafkaHeaders.DLT_EXCEPTION_CAUSE_FQCN)).isEqualTo(IllegalArgumentException.class.getName());
+        assertThat(headerValue(dlt, KafkaHeaders.DLT_ORIGINAL_TOPIC)).isEqualTo("slot-commands");
+        assertThat(ByteBuffer.wrap(dlt.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_OFFSET).value()).getLong()).isEqualTo(211L);
+        assertThat(headerValue(dlt, "traceparent")).isEqualTo(traceparent);
+        assertThat(headerValue(dlt, "eventId")).isEqualTo(EVENT_ID);
+        // 원본 key·payload는 바꾸지 않는다 (재처리 데이터)
+        assertThat(dlt.key()).isEqualTo(record.key());
+        assertThat(dlt.value()).isEqualTo(record.value());
+        assertNoHeaderContains(dlt, MARKER);
+    }
+
+    @Test
+    @DisplayName("DLT 헤더: 예외·원인 메시지에 입력값이 있어도 어떤 헤더에도 남지 않고, 실패 요약은 클래스 이름만 쓴다")
+    void exceptionMessagesInCauseChainAreNotInHeaders() {
+        givenDltSendSucceeds();
+        Exception failure = listenerFailure(new IllegalStateException("바깥 " + MARKER,
+                new DataIntegrityViolationException("Key (name)=(" + MARKER + ") already exists")));
+
+        for (int attempt = 0; attempt < 4; attempt++) {
+            errorHandler.handleOne(failure, record(), consumer, container);
+        }
+
+        ProducerRecord<String, String> dlt = sentToDlt();
+        assertThat(headerValue(dlt, KafkaConfig.FAILURE_SUMMARY_HEADER)).isEqualTo("DataIntegrityViolationException");
+        assertNoHeaderContains(dlt, MARKER);
+    }
+
+    private static void assertNoHeaderContains(ProducerRecord<String, String> record, String marker) {
+        record.headers().forEach(header -> assertThat(new String(header.value(), StandardCharsets.UTF_8))
+                .as("header " + header.key()).doesNotContain(marker));
+    }
+
     private static String headerValue(ProducerRecord<String, String> record, String key) {
         Header header = record.headers().lastHeader(key);
         return header == null ? null : new String(header.value(), StandardCharsets.UTF_8);

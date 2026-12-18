@@ -53,7 +53,8 @@ public class SlotCommandConsumer {
                 ReleaseSlotEvent event = read(record, ReleaseSlotEvent.class, eventType);
                 timed(eventType, () -> slotCommandHandler.handleReleaseSlot(event));
             }
-            default -> throw new IllegalArgumentException("지원하지 않는 이벤트 유형입니다: " + eventType);
+            // 검증되지 않은 헤더 값은 예외 메시지에 넣지 않는다 (예외 메시지는 span 오류 정보·로그로 그대로 나간다)
+            default -> throw new IllegalArgumentException("지원하지 않는 이벤트 유형입니다.");
         }
     }
 
@@ -78,14 +79,15 @@ public class SlotCommandConsumer {
     }
 
     // JSON을 읽고 필수 필드(eventId, slotId, reservationId)와 메시지 키(= slotId)를 검증한다
+    // 예외 메시지에는 메시지 본문·키·필드 값을 넣지 않는다. eventType은 switch에서 확인한 고정 값이라 넣는다
     private <T extends SlotCommand> T read(ConsumerRecord<String, String> record, Class<T> type, String eventType) {
         T event = jsonMapper.readValue(record.value(), type);
 
         if (event.eventId() == null || event.slotId() == null || event.reservationId() == null) {
-            throw new IllegalArgumentException(eventType + " 필수 필드가 없습니다: " + record.value());
+            throw new IllegalArgumentException(eventType + " 필수 필드가 없습니다.");
         }
         if (!event.slotId().toString().equals(record.key())) {
-            throw new IllegalArgumentException("메시지 키와 slotId가 다릅니다. key=" + record.key() + ", slotId=" + event.slotId());
+            throw new IllegalArgumentException("메시지 키와 slotId가 다릅니다.");
         }
         return event;
     }
