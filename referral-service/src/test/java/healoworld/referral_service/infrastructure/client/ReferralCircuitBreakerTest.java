@@ -10,6 +10,7 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.openfeign.support.SpringMvcContract;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,7 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ReferralCircuitBreakerTest {
-    private final ReferralCircuitBreaker capability = new ReferralCircuitBreaker();
+    private final ReferralCircuitBreaker capability = new ReferralCircuitBreaker(
+            new CircuitBreakerProperties(20, 10, 50, Duration.ofSeconds(10), 3));
     private final AtomicInteger calls = new AtomicInteger();
     private final UUID id = UUID.randomUUID();
 
