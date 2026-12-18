@@ -7,6 +7,7 @@ import feign.Target;
 import healoworld.referral_service.infrastructure.client.institution.InstitutionClient;
 import healoworld.referral_service.infrastructure.client.slot.SlotClient;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.openfeign.support.SpringMvcContract;
 
@@ -19,8 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ReferralCircuitBreakerTest {
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     private final ReferralCircuitBreaker capability = new ReferralCircuitBreaker(
-            new CircuitBreakerProperties(20, 10, 50, Duration.ofSeconds(10), 3));
+            new CircuitBreakerProperties(20, 10, 50, Duration.ofSeconds(10), 3),
+            meterRegistry);
     private final AtomicInteger calls = new AtomicInteger();
     private final UUID id = UUID.randomUUID();
 
@@ -47,6 +50,13 @@ class ReferralCircuitBreakerTest {
         assertEquals(10, calls.get());
         assertThrows(FeignException.NotFound.class, () -> slot.getReservationContext(id));
         assertEquals(11, calls.get());
+
+        assertEquals(1.0, meterRegistry.get("resilience4j.circuitbreaker.state")
+                .tags("name", "institution-service", "state", "open").gauge().value());
+        assertEquals(1.0, meterRegistry.get("resilience4j.circuitbreaker.not.permitted.calls")
+                .tag("name", "institution-service").counter().count());
+        assertEquals(1.0, meterRegistry.get("resilience4j.circuitbreaker.state")
+                .tags("name", "slot-service", "state", "closed").gauge().value());
     }
 
     @Test

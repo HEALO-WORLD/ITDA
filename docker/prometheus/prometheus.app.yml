@@ -2,7 +2,7 @@
 # 같은 compose 네트워크 안이라 서비스 이름으로 직접 수집한다 (로컬 전체 실행, EC2 배포 공통)
 # 인프라만 띄우고 앱은 IDE로 실행할 때는 prometheus.yml(host.docker.internal)을 사용한다
 global:
-  scrape_interval: 15s
+  scrape_interval: 5s
 
 scrape_configs:
   - job_name: api-gateway

@@ -5,6 +5,8 @@ import feign.FeignException;
 import feign.InvocationHandlerFactory;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
 
@@ -15,7 +17,7 @@ import java.time.Duration;
 public class ReferralCircuitBreaker implements Capability {
     private final CircuitBreakerRegistry registry;
 
-    public ReferralCircuitBreaker(CircuitBreakerProperties properties) {
+    public ReferralCircuitBreaker(CircuitBreakerProperties properties, MeterRegistry meterRegistry) {
 
         CircuitBreakerConfig config = CircuitBreakerConfig.custom()
                 .slidingWindowSize(properties.slidingWindowSize())
@@ -28,6 +30,10 @@ public class ReferralCircuitBreaker implements Capability {
                 .build();
 
         this.registry = CircuitBreakerRegistry.of(config);
+
+        TaggedCircuitBreakerMetrics
+                .ofCircuitBreakerRegistry(registry)
+                .bindTo(meterRegistry);
     }
 
 
