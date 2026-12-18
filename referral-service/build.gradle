@@ -30,6 +30,8 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 	implementation 'org.springframework.boot:spring-boot-starter-kafka'
 	implementation 'org.springframework.cloud:spring-cloud-starter-openfeign'
+	implementation 'io.github.resilience4j:resilience4j-circuitbreaker:2.3.0'
+	implementation 'io.github.resilience4j:resilience4j-micrometer:2.3.0'
 	// Feign 호출을 Micrometer Observation으로 감싸 CLIENT span을 만들고 traceparent 헤더를 전파한다
 	// spring-cloud-openfeign은 이 모듈(MicrometerObservationCapability)이 있을 때만 연동을 켠다. 없으면 referral → institution·slot 호출이 별도 trace로 끊긴다
 	implementation 'io.github.openfeign:feign-micrometer'
@@ -47,10 +49,6 @@ dependencies {
 	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testImplementation 'org.testcontainers:testcontainers-postgresql'
 	testImplementation 'org.testcontainers:testcontainers-kafka'
-	// Outbox trace 테스트에서 실제 OpenTelemetry SDK로 span을 만들고, 종료된 span(부모·오류 상태)을 메모리에서 확인한다
-	// starter는 bridge를 runtime 범위로만 제공하므로 테스트 코드가 직접 쓰는 bridge는 테스트 컴파일 범위에 둔다 (버전은 Boot BOM)
-	testImplementation 'io.micrometer:micrometer-tracing-bridge-otel'
-	testImplementation 'io.opentelemetry:opentelemetry-sdk-testing'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'
@@ -77,22 +75,5 @@ ext {
 dependencyManagement {
 	imports {
 		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
-	}
-	// [Feign 버전 오버라이드] 네트워크 오류(ConnectException·SocketTimeoutException 등 IOException) 때 Feign CLIENT span과
-	// http.client.requests 지표가 남지 않는 문제를 고친다. feign-micrometer 13.6.1의 MicrometerObservationCapability는
-	// FeignException만 잡아 IOException이면 Observation을 끝내지 않는다. 13.13부터 모든 예외에서 error·stop을 부르고
-	// 호출 동안 Observation scope를 연다 (OpenFeign PR #3407, https://github.com/OpenFeign/feign/pull/3407)
-	// Spring Cloud 2025.1.x BOM(spring-cloud-openfeign 5.0.x)은 아직 13.6.1을 관리하므로 고친 버전을 여기서 직접 지정한다
-	// feign.version 속성을 덮어쓰면 feign-bom 13.13의 부모 POM이 Jackson 2·JUnit BOM까지 바꾸므로, Feign 모듈 다섯 개만 고정한다
-	// Spring Cloud가 검증한 조합이 아니어서 회귀 테스트(FeignErrorTracing*Test)로 확인한다
-	// 제거 조건: Spring Cloud BOM이 13.13 이상을 관리하고 회귀 테스트가 통과하면 이 블록을 지운다
-	dependencies {
-		dependencySet(group: 'io.github.openfeign', version: '13.13') {
-			entry 'feign-core'
-			entry 'feign-micrometer'
-			entry 'feign-slf4j'
-			entry 'feign-form'
-			entry 'feign-form-spring'
-		}
 	}
 }
