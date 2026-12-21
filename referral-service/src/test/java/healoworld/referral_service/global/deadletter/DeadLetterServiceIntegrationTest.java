@@ -49,7 +49,7 @@ import static org.mockito.Mockito.verify;
  * - Kafka 발행은 KafkaTemplate을 Mock으로 바꿔 확인한다 (실제 브로커 발행은 이 테스트의 범위가 아니다).
  */
 @DataJpaTest
-@Import({DeadLetterService.class, QuerydslConfig.class})   // 같은 슬라이스에 뜨는 Querydsl 커스텀 리포지토리용
+@Import({DeadLetterService.class, DeadLetterReprocessTracing.class, QuerydslConfig.class})   // 같은 슬라이스에 뜨는 Querydsl 커스텀 리포지토리용
 @ActiveProfiles("test")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -191,7 +191,7 @@ class DeadLetterServiceIntegrationTest extends PostgresContainerSupport {
 
     private DeadLetterEvent event(int partition, long offset) {
         return DeadLetterEvent.create(topic, partition, offset, "key", UUID.randomUUID().toString(), "SlotHeld",
-                "{}", "java.lang.IllegalArgumentException", "IllegalArgumentException");
+                "{}", "java.lang.IllegalArgumentException", "IllegalArgumentException", null);
     }
 
     private DeadLetterEvent save(DeadLetterEvent event) {

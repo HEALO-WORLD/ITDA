@@ -189,6 +189,96 @@ Boot의 `ConcurrentKafkaListenerContainerFactoryConfigurer`로 설정을 통째�
 
 **결과(실행 검증):** `slot-results process(ERROR) → slot-results-dlt send → slot-results-dlt process`가 하나의 Trace로 이어지고, DLT 저장 테이블(`p_dead_letter_events`)에도 저장됩니다. slot의 `slot-commands-dlt`도 같은 결과입니다.
 
+### 5.1 DLT 재처리와 최초 실패 Trace 연결 (Span Link)
+
+**문제:** 관리자가 실패 메시지를 재처리(`POST /api/v1/{slot|referral}-dead-letters/{id}/reprocess`)하면 새 관리자 요청 Trace에서 원본 토픽으로 다시 발행됩니다. DLT 저장 행에는 Trace 정보가 없어서, **재처리 Trace에서 최초 실패 Trace를 찾을 방법이 없었습니다**(DB 행의 eventId로 로그를 거꾸로 찾아야 했음).
+
+**왜 부모가 아니라 Span Link인가**
+
+| 방식 | 문제 |
+|---|---|
+| 저장한 traceparent를 재처리의 **부모**로 사용 | 관리자 요청(Gateway → 서비스) Trace가 끊긴다. 최초 실패가 며칠 전이면 몇 일짜리 Trace 하나가 되고, Tempo 보관 기간(72h)이 지나 원본이 지워지면 부모 없는 조각이 남는다 |
+| 재발행 메시지에 원래 traceparent를 그대로 실음 | 위와 같음. 또 재처리로 생긴 재소비·재-DLT가 최초 Trace에 섞여 구분이 어렵다 |
+| **관리자 요청을 부모로 두고 최초 실패를 Link** (채택) | 재처리 Trace는 관리자 요청부터 재소비까지 온전하고, 최초 실패 Trace는 Link로 이동 가능. 원본이 보관 기간을 넘겨 지워져도 재처리 Trace는 그대로 남는다 |
+
+**Trace 구조**
+
+```text
+[변경 전]
+Trace A (최초 실패): slot-commands process(ERROR) → slot-commands-dlt send → slot-commands-dlt process(DB 저장)
+Trace B (관리자 재처리): http post .../reprocess → slot-commands send → slot-commands process      ← A와 연결 정보 없음
+
+[변경 후]
+Trace A: (같음) ……………………… slot-commands-dlt send(span S) ─┐  DB: trace_parent = 00-A-S-01
+Trace B: http post .../reprocess (SERVER)                      │
+         └ dead-letter reprocess (INTERNAL, link → A/S) ◀──────┘
+             └ slot-commands send → slot-commands process (재소비. 다시 실패하면 → slot-commands-dlt send(span S2) → 새 DLT 행 trace_parent = 00-B-S2-..)
+Trace C: 두 번째 재처리 → dead-letter reprocess (link → B/S2)   ← 재-DLT가 반복되면 Link가 사슬로 이어진다
+```
+
+**구현 요점(slot·referral 동일)**
+
+- **저장:** `DeadLetterConsumer`가 DLT 레코드의 `traceparent` 헤더를 `p_dead_letter_events.trace_parent`에 그대로 저장합니다. spring-kafka가 DLT 발행 때 이 헤더를 지우고 새로 넣으므로(`KafkaRecordSenderContext`) 값은 **DLT send span**을 가리킵니다. 헤더가 없거나 2개 이상이거나 형식이 틀리면(version `00`만, 소문자 hex, 전부 0인 ID 거부) NULL로 저장하고 DLT 저장은 그대로 진행합니다(`DeadLetterTraceParent`). baggage·tracestate는 저장하지 않습니다.
+- **재처리:** 행 잠금·PENDING 확인 뒤 재발행 구간만 `dead-letter reprocess` span으로 감쌉니다(`DeadLetterReprocessTracing`). Micrometer 공개 API(`Span.Builder.addLink`)로 **시작 전에** Link를 붙이고, 부모는 현재 span(관리자 요청)으로 명시합니다. 저장한 값은 부모로도, 전파기 fallback으로도 쓰지 않습니다. 재발행 메시지의 `traceparent`는 Kafka Observation이 재처리 span 기준으로 새로 넣습니다.
+- **sampled:** flags 전체가 아니라 sampled 비트(최하위 비트)로 판단합니다(`01`·`03` → true, `00`·`02` → false). sampled=false인 문맥도 Link로 남깁니다(OTel SDK는 유효한 ID면 sampled 여부와 무관하게 Link를 유지). 다만 그 원본 Trace는 수집되지 않았으므로 Link를 따라가도 열리지 않습니다.
+- **속성:** `dead_letter.original_topic`만 남기고, 값이 각 서비스의 DLT 원본 토픽 목록(slot: `slot-commands`, referral: `slot-results`·`equipment-events`)에 있을 때만 붙입니다. deadLetterId·eventId·관리자 ID는 span 속성·메트릭 태그로 쓰지 않습니다. 새 메트릭은 없습니다.
+- **실패 처리:** span 생성·Link 변환이 실패해도 span 없이 기존대로 재발행합니다(관측 실패가 재처리를 막지 않음). 재발행 실패(타임아웃·인터럽트 포함)면 span을 ERROR로 끝내고 기존 예외(`DEAD_LETTER_REPUBLISH_FAILED`, 503)를 그대로 던집니다. Tracer 빈이 없거나 tracing이 꺼진 환경에서는 기존과 같이 동작합니다.
+- **바꾸지 않은 것:** ADMIN 검사, 비관적 잠금, PENDING 검사, 15초 발행 타임아웃, 트랜잭션, 재시도·BackOff·ACK, 멱등성, DLT 중복 방지, 예외 매핑, 응답 DTO(`DeadLetterDetailResponse`).
+
+**의미와 한계**
+
+- `REPROCESSED`는 **Kafka 재발행 성공**을 뜻합니다. 원래 Consumer의 업무 처리 성공은 뜻하지 않습니다. 재소비 결과는 재처리 Trace의 `... process` span 상태(또는 새 DLT 행)로 확인합니다.
+- 재처리 span은 재발행이 끝나면 닫히고, DB 커밋(`REPROCESSED` 기록)은 그 뒤입니다. 재발행 성공 후 커밋이 실패하면 메시지는 이미 발행됐는데 행은 `PENDING`으로 남을 수 있습니다(변경 전부터 있던 동작. 재소비는 Consumer 멱등성으로 처리). 이때 Trace에는 재처리 span이 정상(UNSET)으로 보입니다.
+- 거부된 요청(403·404·409)은 재처리 span을 만들지 않습니다(관리자 요청 SERVER span만 남음).
+- Tempo 보관 기간은 72시간입니다. 최초 실패가 그보다 오래됐으면 Link는 남지만 원본 Trace는 열리지 않습니다. 기존 행(NULL)과 형식이 틀린 값은 Link 없이 재처리됩니다.
+- 재발행 실패 시 관리자 요청 SERVER span은 503 응답이어도 UNSET입니다(예외를 `@ExceptionHandler`가 처리하는 기존 동작). 실패는 하위 `dead-letter reprocess` span의 ERROR로 확인합니다.
+
+**DB 변경과 적용 방법**
+
+```sql
+-- slot_db, referral_db 각각. 파일: */src/main/resources/db/manual/dead_letter_trace_parent.sql
+ALTER TABLE p_dead_letter_events ADD COLUMN IF NOT EXISTS trace_parent varchar(55);   -- nullable, 기본값·인덱스 없음
+```
+
+- 모든 환경이 `ddl-auto: update`라 새 버전 앱이 기동하며 같은 컬럼을 추가합니다. 그래도 **배포 전에 운영자가 수동 SQL을 먼저 적용**합니다: ADD COLUMN은 메타데이터만 바꾸지만 ACCESS EXCLUSIVE 락을 잠깐 잡으므로, 앱 기동 중 긴 트랜잭션 뒤에서 대기하며 다른 쿼리를 막는 상황을 피하려는 것입니다.
+- 스크립트는 `SET LOCAL lock_timeout = '3s'`로 대기를 제한합니다. 시간 초과(SQLSTATE `55P03`)면 아무것도 바뀌지 않으니 잠시 후 다시 실행합니다. `IF NOT EXISTS`라 반복 실행해도 안전합니다.
+- 적용 순서: ① slot_db·referral_db에 수동 SQL 적용 → ② 결과 확인 쿼리(파일 끝)로 `character varying(55)`, `is_nullable = YES`, 기본값 없음 확인 → ③ 앱 배포.
+- 기존 행은 NULL로 남습니다(backfill 없음).
+- **롤백 호환:** 이전 버전 앱은 이 컬럼을 모르고 INSERT 컬럼 목록에서도 빼므로, 컬럼이 있는 DB에서 그대로 동작합니다. 롤백 때는 앱만 되돌리고 **컬럼은 지우지 않습니다**(Flyway 등 스키마 관리 도구는 도입하지 않음).
+- 검증: `DeadLetterTraceParentSchemaTest`(기존 행이 있는 이전 버전 테이블에 2회 적용, 이전 버전 INSERT 성공, 인덱스 수 불변, 다른 트랜잭션이 행을 잠근 상태에서 약 3초 뒤 `55P03`로 실패하고 변경 없음, 엔티티 매핑과 컬럼 정의 일치).
+
+**검증 결과**
+
+자동화 테스트(Testcontainers Kafka·PostgreSQL, 서비스별):
+
+| 테스트 | slot | referral | 확인 내용 |
+|---|---|---|---|
+| `DeadLetterTraceParentTest` | 27 | 27 | 유효·누락·중복 헤더, 형식·길이·0 ID, flags 00·01·02·03·80·ff·fe의 sampled 판단 |
+| `DeadLetterReprocessTracingTest` | 20 | 20 | 부모 = 현재 span, Link = 저장 문맥, 발행 실패·타임아웃·인터럽트(플래그 유지), 403·404·409 span 없음, Tracer 없음·NOOP, span 생성 실패 시 재발행 1회, Context 복원 |
+| `DeadLetterReprocessTracingIntegrationTest` | 6 | 3 | 실제 HTTP 재처리: DB 값 = DLT send span, 재처리 span 부모 = 관리자 SERVER span, 재발행·재소비 전파, 재-DLT 사슬, NULL·잘못된 값 행, (slot) 발행 실패 503·PENDING, 403·404·409 |
+| `DeadLetterTraceParentSchemaTest` | 3 | 3 | 위 DB 변경 검증 |
+
+- 변이 확인: 저장 제거(Consumer에서 `null` 저장), Link 제거, scope 제거(`withSpan` 없음)를 각각 넣으면 두 서비스 모두 새 테스트가 실패한다.
+- 재소비 **성공** 경로(slot `HELD`, referral 예약 `HELD`)는 통합 테스트로 확인했다. 로컬 E2E에서는 재현하지 않았다: slot은 검증 실패(키 불일치·필드 누락·JSON 오류)만 DLT로 보내므로 같은 메시지를 다시 보내면 다시 실패하며, 업무 로직을 바꾸지 않는 범위에서는 성공 조건을 만들 수 없다.
+
+로컬 E2E(2026-12-21, 격리 Compose 프로젝트, 가상 데이터, Gateway 경유 실제 관리자 API):
+
+| 시나리오 | 결과 |
+|---|---|
+| 신규 DLT 저장 | DB `trace_parent` = Tempo의 `<topic>-dlt send` span (slot·referral 모두 일치) |
+| 관리자 재처리 Trace | `gateway http post` → `HTTP POST` → `http post /api/v1/{slot\|referral}-dead-letters/{deadLetterId}/reprocess` → `dead-letter reprocess`(Link) → `<topic> send` → `<topic> process` → (재실패 시) `<topic>-dlt send` → `<topic>-dlt process`. 루트는 Gateway, 관리자 Trace ID가 끝까지 유지됨 |
+| Span Link | Tempo 원본 JSON의 `links`에 원본 traceId·DLT send spanId. 재처리 span 속성은 `dead_letter.original_topic` 하나 |
+| TraceQL | `{ link:traceID = "<원본>" }`, `{ link:spanID = "<DLT send span>" }` 각각 재처리 Trace 1건. `{ name = "dead-letter reprocess" && link:traceID != nil }` = Link 있는 재처리만 |
+| 재-DLT 사슬 | 재처리 1 → 재실패 → 새 DLT 행 `trace_parent` = 재처리 1 Trace의 DLT send span → 재처리 2의 Link = 재처리 1 Trace (slot·referral) |
+| 기존 NULL 행 | Link 없이 정상 재처리, 재발행·재소비 전파 정상 |
+| 원본이 Tempo에 없는 경우 | 72시간이 지나 삭제된 원본, sampled=false로 수집되지 않은 원본(flags `00`) 모두 저장값으로 Link가 만들어짐. Link 대상 Trace만 열리지 않음 |
+| REQUESTER·토큰 없음 | Gateway에서 403·401, 행은 PENDING 유지 |
+| 정상 예약 Saga | `CONFIRMED`, span 21개, 4개 서비스, 루트 1개 |
+| 민감 정보 | 수집한 Trace JSON 14건에서 환자 표식·예외 메시지·payload·Authorization·관리자 ID·`traceparent` 문자열 0건, 쿼리스트링 점검 TraceQL 0건 |
+| DB 적용·롤백 | 이전 버전 앱 실행 중 수동 SQL 2회 적용(2회차 skip) → 신규 앱 기동(추가 ALTER 없음) → 이전 이미지로 되돌림: 새 DLT 저장(`trace_parent` NULL)과 `trace_parent`가 있는 행의 재처리 모두 정상, 컬럼 유지 |
+
+참고(관찰): Tempo `/api/v2/traces/{id}`는 없는 Trace에도 HTTP 200과 빈 `{"trace":{}}`를 돌려준다. 원본 존재 여부는 상태 코드가 아니라 span 수로 판단한다. Tempo 원본 JSON의 Link에는 trace flags(sampled)가 나오지 않는다.
+
 ## 6. 민감 정보 보호
 
 ### 6.1 발견한 문제
@@ -395,6 +485,14 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 | referral-service | 1,200개 통과 | 위와 같음 |
 | **합계** | **1,683개, 실패 0** | 건너뜀 1개는 `MEASURE=true`일 때만 실행하는 기존 측정 테스트 |
 
+DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다시 실행한 결과(2026-12-17, 두 서비스만 실행):
+
+| 서비스 | 전체 | 통과 | 건너뜀 | 실패 |
+|---|---|---|---|---|
+| slot-service | 409 | 408 | 1 | 0 |
+| referral-service | 1,269 | 1,269 | 0 | 0 |
+| **합계** | **1,678** | **1,677** | **1** | **0** |
+
 ### 8.2 업무 시나리오 Trace(로컬, 가상 데이터)
 
 | 시나리오 | 업무 결과 | Trace |
@@ -407,6 +505,7 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 | 취소(보상) | 성공 | span 6개 |
 | 소비 실패 → DLT | DLT 테이블 저장 | 소비 ERROR → DLT send → DLT process, 하나의 Trace |
 | 환자명·연락처 검색 | 필터 정상(1건) | `http.uri`에 path만 남음 |
+| DLT 관리자 재처리(§5.1) | `REPROCESSED`, 재실패 시 새 DLT 행 | 관리자 Trace(Gateway 루트) 안에 `dead-letter reprocess` → 재발행 → 재소비, 최초 실패 DLT send span으로 Span Link |
 
 ### 8.3 운영 안정성
 
@@ -453,6 +552,14 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 # Feign 네트워크 오류(연결 거부·타임아웃 등). HTTP 4xx·5xx 응답은 UNSET이라 span.http.status_code로 따로 본다 (§4.1)
 { kind = client && status = error && span.http.status_code = "CLIENT_ERROR" }
 
+# DLT 재처리(§5.1): 재처리 span 전체 / 최초 실패 Trace(traceId)를 Link한 재처리 찾기 / 특정 DLT send span을 Link한 재처리
+{ name = "dead-letter reprocess" }
+{ name = "dead-letter reprocess" && link:traceID != nil }
+{ link:traceID = "<최초 실패 traceId>" }
+{ link:spanID = "<DB trace_parent의 3번째 칸(span ID)>" }
+# 재발행에 실패한 재처리
+{ name = "dead-letter reprocess" && status = error }
+
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
 ```
@@ -463,6 +570,7 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 2. Tempo에서 traceId로 전체 흐름을 열고, ERROR span과 가장 긴 span을 찾는다.
 3. Kafka 구간은 `send` → `process` 사이 간격으로 소비 지연을, `outbox publish` 시작 시각으로 Outbox 대기를 구분한다.
 4. 의뢰 상태가 기대와 다르면 `slot-results process` span의 하위 `outbox publish`가 있는지(다음 명령이 나갔는지) 확인한다.
+5. DLT 재처리 Trace는 `dead-letter reprocess` span의 Link로 최초 실패 Trace를 연다. 반대로 최초 실패에서 재처리를 찾을 때는 DB `trace_parent`의 traceId로 `{ link:traceID = "..." }`를 조회한다.
 
 ## 10. 실행 환경별 설정
 
@@ -495,6 +603,9 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - 도입 전후 CPU·메모리·API 응답 시간 비교
 - ~~Kafka 재시도(backoff) 시도별 span 구조~~ → Testcontainers 통합 테스트로 검증 (`SlotCommandRetryTracingIntegrationTest` 등, 시도마다 같은 부모의 형제 consumer span, DLT send는 마지막 시도의 자식)
 - Tempo 72시간 보관 후 실제 삭제
+- Grafana UI에서 Span Link를 눌러 연결된 Trace로 이동하는 화면 동작(§5.1). Grafana Tempo 데이터소스 프록시 API로 재처리 Trace(Link 포함)와 연결된 원본 Trace 조회까지만 확인했다
+- 로컬 E2E에서 slot·referral 재소비 성공 경로(§5.1, 통합 테스트로만 확인)
+- 운영 DB에 수동 SQL 적용(§5.1, 로컬 격리 DB에서만 적용)
 - 운영 샘플링 비율
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
@@ -505,8 +616,10 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 
 - Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
 - Trace에서 업무 오류 종류(ErrorCode)는 보이지 않는다(§6.5). 필요하면 고정 값만 쓰는 span 속성 계측을 따로 검토한다.
+- 관리자 API의 HTTP span(`http.url`·`http.uri`)에는 경로 변수(deadLetterId 등)가 그대로 남는다. 다른 API의 경로 변수와 같은 기존 정책이며, 재처리 span에는 넣지 않았다.
+- 재처리 span이 끝난 뒤 DB 커밋이 실패하면 메시지는 재발행됐는데 행은 PENDING으로 남을 수 있다(기존 동작, §5.1).
 
-**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 ## 12. 참고 자료
 
