@@ -15,6 +15,9 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> 
     // 미발행 이벤트를 생성 순서대로 최대 100건
     List<OutboxEvent> findTop100ByPublishedAtIsNullOrderByCreatedAtAsc();
 
+    // 미발행 이벤트 건수. 종료 직전 발행 뒤 남은 건수를 로그에 남길 때 쓴다
+    long countByPublishedAtIsNull();
+
     @Modifying(clearAutomatically = true)
     @Transactional
     @Query("update OutboxEvent e set e.publishedAt = :now, e.updatedAt = :now where e.id = :id")
