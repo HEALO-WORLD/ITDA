@@ -48,7 +48,7 @@ import static org.mockito.Mockito.verify;
  * - @DirtiesContext를 쓰지 않는다: 테스트 프로필이 ddl-auto: create-drop이라 컨텍스트를 닫으면 테이블이 지워져 다른 테스트가 깨진다.
  */
 @DataJpaTest
-@Import(DeadLetterService.class)
+@Import({DeadLetterService.class, DeadLetterReprocessTracing.class})
 @ActiveProfiles("test")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -188,7 +188,7 @@ class DeadLetterServiceIntegrationTest extends PostgresContainerSupport {
 
     private DeadLetterEvent event(int partition, long offset) {
         return DeadLetterEvent.create(topic, partition, offset, "key", UUID.randomUUID().toString(), "HoldSlots",
-                "{}", "java.lang.IllegalArgumentException", "IllegalArgumentException");
+                "{}", "java.lang.IllegalArgumentException", "IllegalArgumentException", null);
     }
 
     private DeadLetterEvent save(DeadLetterEvent event) {

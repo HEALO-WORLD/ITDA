@@ -31,6 +31,7 @@ public class DeadLetterService {
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final DeadLetterEventRepository deadLetterEventRepository;
+    private final DeadLetterReprocessTracing reprocessTracing;
 
     // 최신 저장순 목록. status를 생략하면 전체 상태를 조회한다
     @Transactional(readOnly = true)
@@ -58,6 +59,15 @@ public class DeadLetterService {
 
         DeadLetterEvent event = getPendingForUpdate(deadLetterId);
 
+        // 재발행을 "dead-letter reprocess" span으로 감싸 최초 장애 trace와 Span Link로 잇는다 (관측 전용, 결과·예외는 그대로)
+        reprocessTracing.run(event, () -> republish(event));
+
+        // REPROCESSED는 Kafka 재발행 성공을 뜻한다. 원래 Consumer의 업무 처리 성공은 뜻하지 않는다
+        event.markReprocessed(userId);
+        return DeadLetterDetailResponse.from(event);
+    }
+
+    private void republish(DeadLetterEvent event) {
         ProducerRecord<String, String> record =
                 new ProducerRecord<>(event.getOriginalTopic(), event.getMessageKey(), event.getPayload());
         addHeader(record, "eventId", event.getEventId());
@@ -71,9 +81,6 @@ public class DeadLetterService {
             log.warn("실패 메시지 재발행 실패 id={} topic={}", event.getId(), event.getOriginalTopic(), e);
             throw new BaseException(ErrorCode.DEAD_LETTER_REPUBLISH_FAILED);
         }
-
-        event.markReprocessed(userId);
-        return DeadLetterDetailResponse.from(event);
     }
 
     public DeadLetterDetailResponse ignore(UUID userId, Role role, UUID deadLetterId) {
