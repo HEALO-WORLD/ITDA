@@ -31,3 +31,10 @@ datasources:
 
     # 기존 Prometheus를 기본 데이터소스로 유지한다.
     isDefault: false
+
+    jsonData:
+      # Explore의 Service Graph가 노드·연결선을 그릴 때 조회할 Prometheus 데이터소스.
+      # Tempo Metrics Generator가 원격 쓰기로 넣은 traces_service_graph_* 메트릭을 읽는다.
+      # 위 Prometheus 데이터소스의 고정 uid(prometheus)를 가리킨다.
+      serviceMap:
+        datasourceUid: prometheus
