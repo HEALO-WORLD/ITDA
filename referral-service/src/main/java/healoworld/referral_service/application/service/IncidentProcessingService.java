@@ -7,7 +7,9 @@ import healoworld.referral_service.domain.enums.ReferralStatus;
 import healoworld.referral_service.domain.enums.ReservationStatus;
 import healoworld.referral_service.global.exception.BaseException;
 import healoworld.referral_service.infrastructure.repository.*;
+import io.micrometer.tracing.Tracer;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.NestedExceptionUtils;
 import org.springframework.stereotype.Service;
@@ -66,6 +68,8 @@ public class IncidentProcessingService {
     private final ReferralHistoryService referralHistoryService;
     // 선점·완료·실패 기록과 재시도 가능 시각(next_retry_at)의 기준 (한국 시간)
     private final Clock clock;
+    // 관측 전용: 선점한 작업의 span과 최초 장애 Link. 업무 결과에 영향을 주지 않는다
+    private final IncidentTaskTracing tracing;
 
     public IncidentProcessingService(
             IncidentReferralRepository incidentReferralRepository,
@@ -77,7 +81,8 @@ public class IncidentProcessingService {
             PlatformTransactionManager transactionManager,
             @Value("${itda.incident-processing.lock-duration:PT5M}") Duration lockDuration,
             @Value("${itda.incident-processing.retry-delay:PT1M}") Duration retryDelay,
-            Clock clock
+            Clock clock,
+            ObjectProvider<Tracer> tracerProvider
     ) {
         this.incidentReferralRepository = incidentReferralRepository;
         this.incidentAffectedReferralRepository = incidentAffectedReferralRepository;
@@ -94,6 +99,7 @@ public class IncidentProcessingService {
         this.lockDuration = lockDuration;
         this.retryDelay = retryDelay;
         this.clock = clock;
+        this.tracing = new IncidentTaskTracing(tracerProvider);
     }
 
     // 트랜잭션: 호출한 쪽 트랜잭션에 참여하지 않는다(NOT_SUPPORTED). DB 작업은 모두 newTransaction 안에서만 한다
@@ -103,11 +109,24 @@ public class IncidentProcessingService {
     //  T3 실패 기록: T2가 롤백된 뒤 새 트랜잭션에서 markFailed(). 내 잠금이 아니면 0이 되어 다른 작업자의 기록을 덮어쓰지 않는다
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Outcome process(UUID incidentReferralId) {
-        return process(incidentReferralId, LocalDateTime.now(clock));
+        return process(incidentReferralId, LocalDateTime.now(clock), null);
+    }
+
+    // process(UUID)와 같고, 선점에 성공하면 작업 span에 최초 장애 trace(incidentTraceParent)를 Span Link로 잇는다
+    // incidentTraceParent는 관측 전용이다. 없거나 형식이 틀려도 처리 결과는 같다 (스케줄러가 배치 단위로 미리 조회해 넘긴다)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public Outcome processWithTraceLink(UUID incidentReferralId, String incidentTraceParent) {
+        return process(incidentReferralId, LocalDateTime.now(clock), incidentTraceParent);
     }
 
     // 선점 기준 시각을 지정할 수 있는 실행 (잠금 만료 상황을 재현하는 테스트에서 사용)
     Outcome process(UUID incidentReferralId, LocalDateTime now) {
+        return process(incidentReferralId, now, null);
+    }
+
+    // 관측: T1 선점 성공 직후 작업 span을 열고 T2·T3를 그 범위에서 실행한다. 선점 전(T1)과 NOT_CLAIMED는 span이 없다
+    //       결과는 업무 트랜잭션이 끝난 뒤의 반환값으로 기록하고, span은 정상·예외 모두 finally에서 끝낸다
+    private Outcome process(UUID incidentReferralId, LocalDateTime now, String incidentTraceParent) {
         // DB(TIMESTAMP)는 마이크로초까지만 저장하므로 fencing 비교에 쓰는 lockedUntil을 같은 정밀도로 맞춘다
         LocalDateTime claimedAt = now.truncatedTo(ChronoUnit.MICROS);
         LocalDateTime lockedUntil = claimedAt.plus(lockDuration).truncatedTo(ChronoUnit.MICROS);
@@ -118,19 +137,37 @@ public class IncidentProcessingService {
             return Outcome.NOT_CLAIMED;
         }
 
+        IncidentTaskTracing.TaskSpan span = tracing.start(incidentTraceParent);
         try {
-            newTransaction.executeWithoutResult(status -> handle(incidentReferralId, lockedUntil));
-            return Outcome.SUCCEEDED;
-        } catch (LeaseLostException e) {
-            log.warn("장애 후속 처리 잠금 상실, 변경 롤백. incidentReferralId={}", incidentReferralId);
-            return Outcome.LEASE_LOST;
-        } catch (RuntimeException e) {
-            return recordFailure(incidentReferralId, lockedUntil, e);
+            return processClaimed(incidentReferralId, lockedUntil, span);
+        } catch (RuntimeException | Error e) {
+            // 결과를 기록하지 못한 채 빠져나가는 예외 (T3 실패 기록 자체의 오류 등). 원래 예외를 그대로 다시 던진다
+            span.unexpected();
+            throw e;
+        } finally {
+            span.end();
         }
     }
 
-    // T2: 잠금 → 판단 → 상태 변경 및 알림 저장 → 성공 기록
-    private void handle(UUID incidentReferralId, LocalDateTime lockedUntil) {
+    // T2 처리 → (실패 시) T3 실패 기록. 업무 흐름은 기존과 같고, 결과가 확정된 뒤에만 span에 기록한다
+    private Outcome processClaimed(UUID incidentReferralId, LocalDateTime lockedUntil, IncidentTaskTracing.TaskSpan span) {
+        String resultCode;
+        try {
+            // TransactionTemplate.execute가 정상 반환했다면 T2는 커밋됐다 (커밋 실패는 예외로 아래 catch에 온다)
+            resultCode = newTransaction.execute(status -> handle(incidentReferralId, lockedUntil));
+        } catch (LeaseLostException e) {
+            log.warn("장애 후속 처리 잠금 상실, 변경 롤백. incidentReferralId={}", incidentReferralId);
+            span.leaseLost();
+            return Outcome.LEASE_LOST;
+        } catch (RuntimeException e) {
+            return recordFailure(incidentReferralId, lockedUntil, e, span);
+        }
+        span.succeeded(resultCode);
+        return Outcome.SUCCEEDED;
+    }
+
+    // T2: 잠금 → 판단 → 상태 변경 및 알림 저장 → 성공 기록. 커밋될 결과 코드를 돌려준다 (트랜잭션 경계는 그대로)
+    private String handle(UUID incidentReferralId, LocalDateTime lockedUntil) {
         IncidentReferral task = incidentReferralRepository.findById(incidentReferralId)
                 .orElseThrow(() -> new ProcessingFailure(
                         DATA_INCONSISTENCY,
@@ -191,6 +228,7 @@ public class IncidentProcessingService {
         if (updated == 0) {
             throw new LeaseLostException();
         }
+        return resultCode;
     }
 
     // 잠금을 잡은 뒤의 실제 상태로 처리 방법을 정하고, 필요한 경우에만 도메인 메서드로 상태를 바꾼다
@@ -249,17 +287,27 @@ public class IncidentProcessingService {
 
     // T3: 내 잠금일 때만 FAILED로 기록한다
     // TODO: 데이터 불일치·미정 상태도 지금은 재시도 대상이 된다. 최대 재시도 횟수 또는 영구 실패 표시 방법은 팀 결정 후 반영
-    private Outcome recordFailure(UUID incidentReferralId, LocalDateTime lockedUntil, RuntimeException cause) {
+    // 관측: T3가 커밋된 뒤의 결과로만 기록한다 (FAILED: failure_kind + ERROR, 0건: LEASE_LOST)
+    private Outcome recordFailure(UUID incidentReferralId, LocalDateTime lockedUntil, RuntimeException cause,
+                                  IncidentTaskTracing.TaskSpan span) {
         String lastError = truncate(describe(cause));
         LocalDateTime now = now();
         Integer updated = newTransaction.execute(status -> incidentReferralRepository.markFailed(
                 incidentReferralId, lockedUntil, lastError, now.plus(retryDelay), now));
         if (updated == null || updated == 0) {
             log.warn("장애 후속 처리 실패 기록 생략(잠금 상실). incidentReferralId={}", incidentReferralId);
+            span.leaseLost();
             return Outcome.LEASE_LOST;
         }
         log.warn("장애 후속 처리 실패. incidentReferralId={}, lastError={}", incidentReferralId, lastError);
+        span.failed(failureKind(cause));
         return Outcome.FAILED;
+    }
+
+    // span 속성용 실패 분류 (고정 값). describe()와 같은 기준: ProcessingFailure는 그 분류, 그 밖의 예외는 RETRYABLE
+    static String failureKind(RuntimeException cause) {
+        String kind = cause instanceof ProcessingFailure failure ? failure.kind : RETRYABLE;
+        return kind.substring(1, kind.length() - 1);
     }
 
     // last_error와 로그에 남길 실패 설명을 만든다
@@ -298,8 +346,12 @@ public class IncidentProcessingService {
 
     // 처리할 수 없는 상태. T2를 롤백시키고 원인과 함께 FAILED로 기록된다
     static final class ProcessingFailure extends RuntimeException {
+        // 실패 분류 상수(RETRYABLE 등). 메시지·last_error 형식은 기존과 같다
+        private final String kind;
+
         ProcessingFailure(String kind, String message) {
             super(kind + " " + message);
+            this.kind = kind;
         }
     }
 
