@@ -81,9 +81,9 @@ class IncidentProcessingSchedulerUnitTest {  // 스케줄러의 기능 자체를
 
         InOrder inOrder = inOrder(incidentProcessingService);
 
-        inOrder.verify(incidentProcessingService).process(first);
-        inOrder.verify(incidentProcessingService).process(second);
-        inOrder.verify(incidentProcessingService).process(third);
+        inOrder.verify(incidentProcessingService).processWithTraceLink(first, null);
+        inOrder.verify(incidentProcessingService).processWithTraceLink(second, null);
+        inOrder.verify(incidentProcessingService).processWithTraceLink(third, null);
         inOrder.verifyNoMoreInteractions();
     }
 
@@ -95,13 +95,13 @@ class IncidentProcessingSchedulerUnitTest {  // 스케줄러의 기능 자체를
 
         givenReadyTasks(List.of(first, second), BATCH_SIZE);
 
-        when(incidentProcessingService.process(first))
+        when(incidentProcessingService.processWithTraceLink(first, null))
                 .thenThrow(new IllegalStateException("테스트 오류"));
 
         scheduler.processReadyTasks();
 
-        verify(incidentProcessingService).process(first);
-        verify(incidentProcessingService).process(second);
+        verify(incidentProcessingService).processWithTraceLink(first, null);
+        verify(incidentProcessingService).processWithTraceLink(second, null);
     }
 
     @Test

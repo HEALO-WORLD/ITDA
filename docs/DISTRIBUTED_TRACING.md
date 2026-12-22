@@ -101,6 +101,7 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 | Kafka 발행·소비 | `spring.kafka.template/listener.observation-enabled: true`로 PRODUCER·CONSUMER span 생성, 헤더로 전파 | 기본값은 false라 각 서비스에서 켬 |
 | **Outbox** | 이벤트 저장 시 `OutboxTraceListener`(`@PrePersist`)가 현재 context를 `trace_parent` 컬럼에 기록 → `OutboxPublisher`가 발행할 때 이를 부모로 `outbox publish` span을 열고 Kafka로 전파 | DB 트랜잭션과 Kafka 발행 사이의 시간 차가 있어도 같은 Trace로 이어진다 |
 | `@Scheduled` 작업 | 실행마다 새 루트 span(`task <bean>.<method>`) | Boot `ScheduledTasksObservationAutoConfiguration` |
+| **장애 후속 처리** | 장애 INSERT 때 `EquipmentIncidentTraceListener`가 `trace_parent` 저장 → 스케줄러 회차 span 아래 작업별 `incident task process` span이 이를 **Link**로 참조(부모 아님) | §4.2 |
 
 **Outbox 부모 결정 보완(이번 PR):** `trace_parent`가 없거나 형식이 잘못된 경우, `Propagator.extract()`는 **현재 context(= 스케줄러 실행 span)**를 부모로 삼습니다(`OtelPropagator#extract` → W3C 추출 실패 시 `Context.current()` 유지). 스케줄러 span은 §7에서 Tempo 전송을 제외하므로, 그대로 두면 발행 span이 부모 없는 조각이 됩니다. 그래서 부모를 정하는 동안만 `tracer.withSpan(null)`로 현재 span을 비워서 다음과 같이 동작하게 했습니다.
 
@@ -173,6 +174,121 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 - LoadBalancer 인스턴스 없음은 예외가 아니라 503 응답이라 `UNSET`·503이다. 실제 503과는 상대 SERVER span이 없고 LoadBalancer 경고 로그가 있다는 점으로 구분한다.
 - 응답 전에 연결이 끊기면 JDK `HttpURLConnection`이 요청을 내부에서 한 번 더 보낸다(GET·POST 모두, Feign 버전과 무관한 기존 동작). CLIENT span은 Feign 시도 단위라 1개이고, 상대는 요청을 2번 받을 수 있다.
 - 운영(EC2) 환경은 검증하지 않았다.
+
+### 4.2 장애 후속 처리와 장애 등록 Trace 연결 (Span Link)
+
+**문제:** 장비 장애가 등록되면 referral의 `equipment-events process`가 장애(`p_equipment_incidents`)와 후속 처리 작업(`p_incident_referrals`, PENDING)을 저장하고, 실제 예약 차단·의뢰 재조정·이력·알림은 5초 간격 스케줄러(`IncidentProcessingScheduler`)가 처리합니다. 스케줄러는 `@Scheduled` 실행마다 **새 루트 Trace**를 열고 DB에는 Trace 정보가 없어서, 후속 처리 Trace에서 장애 등록 Trace를 찾을 수 없었습니다. 또 한 회차가 여러 작업을 처리해도 Trace에는 회차 span 하나뿐이라 **작업별 결과(성공·실패·잠금 상실)가 보이지 않았습니다**.
+
+**검토한 방법**
+
+| 방식 | 판단 |
+|---|---|
+| 장애 등록 문맥을 작업 처리의 **부모**로 사용 | 한 회차(scheduler span)가 여러 장애를 처리하므로 부모를 하나로 정할 수 없다. 재시도가 며칠 이어지면 원본 Trace가 계속 늘어나고, 72h 보관이 지나면 부모 없는 조각이 남는다(§5.1과 같은 이유) |
+| 작업(`p_incident_referrals`)마다 생성 문맥 저장(C안) | 작업이 만들어지는 경로가 2개(장애 이벤트, 나중에 확정된 예약)라 저장 지점·컬럼이 늘어난다. 이번 범위에서 제외(후속 이슈) |
+| **장애(`p_equipment_incidents`)에 등록 문맥 1개 저장 + 작업 span을 회차 span의 자식으로 만들고 장애 문맥을 Link(A안 + P2, 채택)** | 스케줄러 Trace와 기존 전송 정책은 그대로이고, 작업별 span이 생기며, 장애 등록 Trace로 Link 이동이 가능하다 |
+
+**Trace 구조**
+
+```text
+[변경 전]
+Trace A (장애 등록): http post /api/v1/equipment-downtimes → … → equipment-events send → equipment-events process(span S)
+Trace B (스케줄러 회차): task incidentProcessingScheduler.processReadyTasks      ← 작업별 span 없음, A와 연결 없음
+
+[변경 후]
+Trace A: (같음) ……………… equipment-events process(span S) ─┐   DB: p_equipment_incidents.trace_parent = 00-A-S-03
+Trace B: task incidentProcessingScheduler.processReadyTasks   │
+           ├ incident task process (link → A/S) ◀──────────────┘   작업 1 (outcome·result_code)
+           └ incident task process (link → A2/S2)                  작업 2 (다른 장애면 그 장애의 등록 문맥)
+Trace C: 실패 후 1분 뒤 재시도 회차 → incident task process (link → A/S)   ← 재시도마다 새 Trace, Link는 같은 장애 문맥
+```
+
+작업이 만들어지는 경로는 두 가지이며, 어느 쪽이든 Link는 **장애 등록 문맥**을 가리킵니다.
+
+1. 장애 이벤트 소비(`EquipmentDowntimeStartedConsumer` → `register()` → `createPendingReferrals()`): 장애 INSERT 때 저장한 `equipment-events process` span.
+2. 장애 등록 뒤 확정된 예약(`SlotResultService` → `linkConfirmedReservation()`): 작업은 SlotBooked 처리 Trace에서 만들어지지만, 작업별 생성 문맥은 저장하지 않으므로 Link는 이 경우에도 장애 등록 문맥이다(SlotBooked Trace로는 이동할 수 없음).
+
+Kafka 재시도로 장애 이벤트가 다시 소비되면 `register()`가 기존 장애를 돌려주므로 저장값은 **첫 시도**의 consumer span으로 남습니다(덮어쓰지 않음).
+
+**구현 요점**
+
+- **저장:** `EquipmentIncidentTraceListener`(`@PrePersist`, `OutboxTraceListener`와 같은 방식)가 장애 INSERT 때 현재 span 문맥을 `Propagator`로 `traceparent` 문자열로 만들어 `trace_parent`(varchar 55)에 넣습니다. baggage·tracestate는 저장하지 않습니다. 형식 검사는 §5.1과 같은 규칙(version `00`, 소문자 hex, 0 ID 거부)이며, DLT와 함께 쓰도록 `global/tracing/TraceParent`로 옮겼습니다(`DeadLetterTraceParent`는 이를 호출, 동작·테스트 동일). 문맥이 없거나 Tracer가 없거나 변환이 실패하면 NULL로 저장하고 장애 등록은 그대로 진행합니다. 컬럼은 `updatable=false`이고 엔티티 메서드도 값이 없을 때만 기록합니다. 기존 행은 NULL로 둡니다(backfill 없음).
+- **조회:** 스케줄러가 처리 대상 작업 ID 목록을 얻은 뒤(비어 있지 않을 때만) **회차당 1번** `findIncidentTraceParents(taskIds)`(작업 ⋈ 장애, `trace_parent IS NOT NULL`)로 작업 ID → 장애 문맥을 읽습니다. 읽기 전용 별도 트랜잭션이고 업무 트랜잭션(T1·T2·T3)과 섞이지 않습니다. 조회가 실패하면 경고 로그(예외 클래스 이름만)를 남기고 **Link 없이** 기존대로 처리합니다. 빈 회차는 이 조회를 하지 않습니다. N+1 없음.
+- **작업 span:** `IncidentProcessingService.processWithTraceLink(taskId, traceParent)`가 T1(작업 점유 + PROCESSING 커밋)에 **성공한 뒤에만** `incident task process` span을 엽니다(`IncidentTaskTracing`). 부모는 현재 span(회차 span)으로 명시하고, 장애 문맥은 Micrometer 공개 API(`Span.Builder.addLink`)로 **시작 전에** Link로만 붙입니다. 저장값은 부모로 쓰지 않습니다. span을 연 동안 `tracer.withSpan`으로 scope를 열어 T2 안의 로그 MDC는 작업 span ID를 갖고, 끝나면 회차 span 문맥·MDC로 돌아갑니다. 점유하지 못한 작업(NOT_CLAIMED)과 빈 회차는 span을 만들지 않습니다.
+- **결과 기록(커밋 결과 기준):**
+
+| 결과 | 작업 span | 상태 | 속성 |
+|---|---|---|---|
+| NOT_CLAIMED | 없음 | — | — |
+| SUCCEEDED (T2 커밋 후) | 있음 | UNSET | `incident.task.outcome=SUCCEEDED`, `incident.task.result_code=<RESCHEDULE_REQUIRED·ALREADY_BLOCKED·SKIPPED_*>` |
+| FAILED (T3 커밋 후) | 있음 | ERROR | `incident.task.outcome=FAILED`, `incident.task.failure_kind=<RETRYABLE·DATA_INCONSISTENCY·UNDECIDED_STATE>` |
+| LEASE_LOST (`markSucceeded`·`markFailed` 0건) | 있음 | UNSET | `incident.task.outcome=LEASE_LOST` |
+| 예상하지 못한 예외(T3 자체 실패 등) | 있음 | ERROR | 없음(예외는 그대로 던짐) |
+
+- **ERROR 표시:** Micrometer `Span`에서 상태를 ERROR로 만드는 공개 API는 `error(Throwable)`뿐입니다. 업무 예외를 그대로 넘기면 예외 메시지(입력값·DB 오류 문구)와 cause가 기록되므로, **고정 문구만 가진 합성 예외** `IncidentTaskTracing.Signal`(cause·스택 없음)을 넘깁니다. Trace의 `exception.type`은 `...IncidentTaskTracing.Signal`이고, 실제 실패 종류는 `incident.task.failure_kind`로 봅니다. 업무 예외 매핑·`last_error` 기록은 바꾸지 않았습니다. 메시지는 Collector(§6.5)에서 다시 `redacted`가 됩니다.
+- **span 상태 관찰:** Micrometer `OtelSpan.end()`는 상태가 UNSET이면 OK로 바꾸는 코드가 있지만, Spring Boot 전체 컨텍스트 통합 테스트와 로컬 E2E의 Tempo 원본 JSON에서 SUCCEEDED·LEASE_LOST 작업 span은 **UNSET**으로 저장되었습니다(회차 span은 Boot 스케줄러 Observation이 OK로 남김).
+- **속성 제한:** 위 3개 키와 고정 값만 씁니다. 작업·장애·의뢰·예약·장비·기관 ID, 환자명, `last_error`, 예외 메시지, claim 종류는 넣지 않습니다. 새 메트릭은 없습니다.
+- **관측 실패 격리:** span 생성·Link 변환·scope·결과 기록·종료의 예외는 모두 잡고 업무 결과를 바꾸지 않습니다. 업무 메서드는 관측 실패 때문에 다시 실행되지 않고(각 1회), 관측 예외가 업무 예외를 덮어쓰지 않습니다. span은 정상·예외 경로 모두 `finally`에서 닫습니다.
+
+**바꾸지 않은 것:** T1(점유 + PROCESSING 커밋) · T2(차단·상태·이력·알림) · T3(실패 기록) 트랜잭션 경계, 조건부 UPDATE·`locked_until` 펜싱·잠금 순서, `markSucceeded()` 0건 → T2 롤백, `markFailed()` 0건 → 다른 워커 보호, PROCESSING 만료 재점유, FAILED 재시도(1분 뒤), 이력·알림 중복 방지, 스케줄러 주기(5초)·배치 크기(50), 점유 쿼리.
+
+**한계**
+
+- T1(점유) 자체가 예외로 실패하면 작업 span이 생기기 전이라 회차 span에서만 보입니다(기존과 같음).
+- NOT_CLAIMED(다른 워커가 먼저 점유)는 span이 없어 Trace에서 보이지 않습니다.
+- Tempo 보관 기간(72h)이 지난 장애는 Link는 남지만 Link 대상 Trace 상세가 열리지 않을 수 있습니다. sampled=false 문맥도 Link로 남지만 원본은 수집되지 않았습니다.
+- 작업별 생성 문맥(나중에 확정된 예약의 SlotBooked Trace)은 저장하지 않습니다.
+- 기존 행(NULL)·형식이 틀린 값은 Link 없이 작업 span만 만듭니다.
+
+**비용**
+
+- DB: 비어 있지 않은 회차마다 읽기 쿼리 1번(작업 ID `IN` 목록, 최대 배치 크기 50, PK·FK 조인). 빈 회차는 추가 쿼리 0번. 장애 INSERT에 varchar(55) 1개.
+- span: 점유에 성공한 작업 1건마다 span 1개(재시도마다 1개). 빈 회차는 늘지 않는다(§7.4의 유휴 측정값에 영향 없음).
+
+**DB 변경과 적용 방법**
+
+```sql
+-- referral_db. 파일: referral-service/src/main/resources/db/manual/equipment_incident_trace_parent.sql
+ALTER TABLE p_equipment_incidents ADD COLUMN IF NOT EXISTS trace_parent varchar(55);   -- nullable, 기본값·인덱스 없음
+```
+
+- §5.1과 같은 절차입니다: `SET LOCAL lock_timeout = '3s'`, `IF NOT EXISTS`로 반복 실행 안전, 데이터 변경 없음. ① 수동 SQL 적용 → ② 파일 끝 확인 쿼리로 `character varying(55)`·`is_nullable = YES`·기본값 없음 확인 → ③ 앱 배포.
+- **롤백:** 이전 버전 앱으로만 되돌리고 컬럼은 지우지 않습니다. 이전 버전은 이 컬럼을 모르므로 새 장애를 NULL로 저장하고 정상 처리합니다(로컬 E2E로 확인).
+
+**검증 결과**
+
+자동화 테스트(referral, Testcontainers PostgreSQL·Kafka):
+
+| 테스트 | 개수 | 확인 내용 |
+|---|---|---|
+| `TraceParentTest` | 16 | 공용 파서: 유효값 해석, null·빈 값·version·대문자·0 ID·flags·길이·구분자 거부(예외 없음), sampled 비트 |
+| `EquipmentIncidentTraceListenerTest` | 7 | 현재 span 저장(sampled·unsampled), baggage·tracestate 미저장, span·Tracer·Propagator 없음 → NULL, 전파기 오류값·예외 → NULL, 처음 값 유지 |
+| `EquipmentIncidentTraceParentSchemaTest` | 3 | 기존 행이 있는 이전 테이블에 2회 적용, 이전 INSERT 성공, 잠금 대기 3초 `55P03`, 엔티티 매핑 일치 |
+| `EquipmentIncidentTraceParentIntegrationTest` | 10 | 실제 INSERT에 consumer span 저장, span 없으면 NULL, 중복 이벤트가 값·`updated_at`을 바꾸지 않음, NULL 유지, 동시 등록(5회 반복), 작업별 일괄 조회(기존 NULL 장애 제외) |
+| `IncidentProcessingTracingTest` | 23 | 부모·Link·T2 중 현재 span, 결과별 상태·속성, NOT_CLAIMED·점유 예외 span 없음, DB 오류 메시지 미노출, Tracer 없음·생성·scope·기록 실패 시 업무 1회·결과 동일 |
+| `IncidentProcessingSchedulerTraceLinkTest` | 4 | 빈 회차·작업 조회 실패 시 문맥 조회 0번, 회차당 1번 조회 후 작업마다 자기 장애 문맥 전달, 문맥 조회 실패 시 모든 작업을 Link 없이 1번씩 처리 |
+| `IncidentProcessingScheduledTracingIntegrationTest` | 8 | 실제 `@Scheduled` + Kafka: 한 회차 2개 장애(같은 회차 부모, 장애별 Link, MDC), FAILED → 재시도, PROCESSING 만료 재점유, 잠금 상실 롤백, 나중에 확정된 예약, 작업 생성 일부 실패 후 Kafka 재시도(첫 시도 문맥 유지), 기존 NULL, 유휴 |
+
+- 기존 테스트는 생성자 인자(`ObjectProvider<Tracer>`)와 스케줄러 호출 메서드 이름만 바꿨고, 검증 조건은 줄이지 않았습니다.
+- referral 전체 테스트(2026-12-21): 1,340개 통과, 실패·건너뜀 0(이전 1,269개 + 새 테스트 71개). DLT 재처리(§5.1)·Kafka 재시도 추적 테스트를 포함합니다.
+- 변이 확인: ① 저장 제거, ② `addLink` 제거, ③ scope 제거, ④ 회차 조회를 빈 Map으로 바꾸기를 각각 넣으면 새 테스트가 실패합니다(①: 통합 6·8건, 리스너 3건 / ②: 통합 6건, 단위 2건 / ③: 통합 1건(MDC), 단위 3건 / ④: 통합 6건, 스케줄러 단위 2건).
+
+로컬 E2E(2026-12-21, 격리 Compose 프로젝트, 가상 데이터, Gateway 경유 실제 API, 실제 스케줄러):
+
+| 시나리오 | 결과 |
+|---|---|
+| DB 적용 | 이전 버전 앱 실행 중 수동 SQL 2회 적용(2회차 `already exists, skipping`), 기존 장애 행 NULL 유지 |
+| 기존 NULL 장애 | 이전 버전에서 만든 PENDING 작업을 새 버전이 처리: 회차 span 아래 작업 span 1개, Link 없음, `SUCCEEDED`·`RESCHEDULE_REQUIRED` |
+| 신규 장애 2건 연속 등록 | DB `trace_parent` = 각 장애 Trace의 `equipment-events process` span(traceId·spanId 일치, flags `03`). 한 회차 Trace에 작업 span 2개, 각각 자기 장애로 Link |
+| 업무 결과 | 예약 `BLOCKED`, 의뢰 `NEEDS_RESCHEDULE`, 이력(`RESERVATION_BLOCKED`) 1건, 재조정 알림 1건(의뢰별) |
+| 실패·재시도 | 의뢰를 가상으로 PENDING으로 바꿔 `RETRYABLE` 실패 2회 → CONFIRMED로 되돌린 뒤 성공. 시도마다 다른 Trace 3개, 실패 span `ERROR`·`failure_kind=RETRYABLE`·`exception.type=...Signal`, 성공 span UNSET, 세 span 모두 같은 장애 문맥으로 Link |
+| TraceQL | `{ link:traceID = "<장애 Trace>" }` 재시도 포함 3건, `{ link:spanID = "<consumer span>" }` 1건, FAILED·`status = error` 조건 각각 실패 회차 2건 |
+| 정상 예약 Saga | `CONFIRMED`, span 21개, 4개 서비스, 루트 1개, 부모 없는 span 0개 |
+| Prometheus | `tasks_scheduled_execution_seconds{code_function="processReadyTasks"}` 유지, 새 incident 메트릭 0개 |
+| 유휴 65초 | `p_equipment_incidents` seq·idx scan 변화 0(회차 조회 없음), 작업 span 0개, 회차 루트 span은 기존대로 수집 |
+| 민감 정보 | 작업 Trace JSON에 UUID·환자 표식·`last_error` 문구·한글 0건 |
+| 롤백 | 이전 이미지(스케줄러 켬)로 되돌림: 새 장애 `trace_parent` NULL로 저장, 작업 정상 처리(작업 span 없음, 변경 전 구조), 컬럼 유지 |
+
+참고(관찰): Tempo 검색 결과의 traceID는 앞자리 0을 빼고 돌려줄 수 있습니다(`0a94…` → `a94…`). 방금 끝난 Trace는 검색에 몇 초 늦게 나타날 수 있어, 존재 여부는 Trace ID 직접 조회의 span 수로 판단했습니다.
 
 ## 5. DLT Consumer 계측 개선
 
@@ -470,6 +586,8 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 
 최종 회귀 시점에 같은 조건으로 다시 측정한 결과도 132건, 162 span으로 재현되었습니다.
 
+장애 후속 처리 작업 span(§4.2)은 점유한 작업이 있을 때만 생기므로 위 유휴 측정값은 바뀌지 않습니다(로컬 E2E 유휴 65초 동안 작업 span 0개).
+
 > **측정하지 않은 항목:** CPU·메모리 사용량, Tempo 저장 용량, API 응답 시간의 변화는 측정하지 않았습니다. Trace 수가 줄어든 만큼 저장·전송량이 줄 것으로 **추정**되지만, 성과 수치로 제시하지 않습니다.
 
 ## 8. 검증 결과
@@ -493,6 +611,8 @@ DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다�
 | referral-service | 1,269 | 1,269 | 0 | 0 |
 | **합계** | **1,678** | **1,677** | **1** | **0** |
 
+장애 후속 처리 Trace 연결(§4.2) 이후 referral 전체 테스트: 1,340개 통과, 실패 0(2026-12-21, referral만 실행).
+
 ### 8.2 업무 시나리오 Trace(로컬, 가상 데이터)
 
 | 시나리오 | 업무 결과 | Trace |
@@ -506,6 +626,7 @@ DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다�
 | 소비 실패 → DLT | DLT 테이블 저장 | 소비 ERROR → DLT send → DLT process, 하나의 Trace |
 | 환자명·연락처 검색 | 필터 정상(1건) | `http.uri`에 path만 남음 |
 | DLT 관리자 재처리(§5.1) | `REPROCESSED`, 재실패 시 새 DLT 행 | 관리자 Trace(Gateway 루트) 안에 `dead-letter reprocess` → 재발행 → 재소비, 최초 실패 DLT send span으로 Span Link |
+| 장애 후속 처리(§4.2) | 예약 `BLOCKED`, 의뢰 `NEEDS_RESCHEDULE`, 실패 시 1분 뒤 재시도 | 스케줄러 회차 Trace 안에 작업별 `incident task process`, 장애 등록 consumer span으로 Span Link |
 
 ### 8.3 운영 안정성
 
@@ -560,6 +681,14 @@ DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다�
 # 재발행에 실패한 재처리
 { name = "dead-letter reprocess" && status = error }
 
+# 장애 후속 처리(§4.2): 작업 span 전체 / 특정 장애 등록 Trace를 Link한 처리(재시도 포함) / DB trace_parent의 span ID로 찾기
+{ name = "incident task process" }
+{ link:traceID = "<장애 등록 traceId>" }
+{ link:spanID = "<p_equipment_incidents.trace_parent의 3번째 칸>" }
+# 실패한 작업 / ERROR 상태 작업 (실패 종류는 span.incident.task.failure_kind 속성으로 구분)
+{ name = "incident task process" && span.incident.task.outcome = "FAILED" }
+{ name = "incident task process" && status = error }
+
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
 ```
@@ -571,6 +700,7 @@ DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다�
 3. Kafka 구간은 `send` → `process` 사이 간격으로 소비 지연을, `outbox publish` 시작 시각으로 Outbox 대기를 구분한다.
 4. 의뢰 상태가 기대와 다르면 `slot-results process` span의 하위 `outbox publish`가 있는지(다음 명령이 나갔는지) 확인한다.
 5. DLT 재처리 Trace는 `dead-letter reprocess` span의 Link로 최초 실패 Trace를 연다. 반대로 최초 실패에서 재처리를 찾을 때는 DB `trace_parent`의 traceId로 `{ link:traceID = "..." }`를 조회한다.
+6. 장애 후 예약 상태가 바뀌지 않았으면 장애 등록 Trace ID로 `{ link:traceID = "..." }`를 조회해 작업 span들(재시도마다 1개)의 `incident.task.outcome`·`failure_kind`를 본다. 결과가 없으면 회차 span(`task incidentProcessingScheduler.processReadyTasks`)의 오류(T1 점유 실패)나 NOT_CLAIMED를 의심한다.
 
 ## 10. 실행 환경별 설정
 
@@ -605,13 +735,17 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - Tempo 72시간 보관 후 실제 삭제
 - Grafana UI에서 Span Link를 눌러 연결된 Trace로 이동하는 화면 동작(§5.1). Grafana Tempo 데이터소스 프록시 API로 재처리 Trace(Link 포함)와 연결된 원본 Trace 조회까지만 확인했다
 - 로컬 E2E에서 slot·referral 재소비 성공 경로(§5.1, 통합 테스트로만 확인)
-- 운영 DB에 수동 SQL 적용(§5.1, 로컬 격리 DB에서만 적용)
+- 운영 DB에 수동 SQL 적용(§4.2·§5.1, 로컬 격리 DB에서만 적용)
+- 장애 후속 처리(§4.2)의 Grafana UI Link 이동 화면, 72시간이 지나 삭제된 장애 Trace로의 Link(E2E 미검증), sampled=false 장애 문맥의 실제 E2E(단위 테스트로만 확인), 여러 referral 인스턴스가 동시에 같은 회차를 점유하는 경쟁의 E2E(통합 테스트로만 확인)
+- `SlotResultRetryTracingIntegrationTest`(Kafka 재시도 추적, §4.2 이전부터 있던 테스트) 간헐 실패: §4.2 작업 중 기존 테스트 묶음 실행에서 1번, 재시도 시도 수가 기대값 4 대신 5로 실패했다. 같은 테스트 단독 2회와 referral 전체 실행(1,340개)에서는 통과했다. **원인은 확정하지 못했고** 테스트는 수정하지 않았다. 후속으로 재현 조건(병렬 실행·Kafka 컨테이너 공유·타이밍)을 검토한다
 - 운영 샘플링 비율
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
 - ~~feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡아 `IOException`이면 Feign CLIENT span이 남지 않는다~~ → slot·referral에서 Feign 13.13으로 고정해 해결(§4.1). HTTP 4xx·5xx span 상태(`UNSET`)와 디코더 단계 `IOException`은 그대로다.
-- 장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다(스케줄러가 새 루트를 연다).
+- ~~장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다~~ → 작업 span의 Span Link로 연결(§4.2). 회차 span은 여전히 새 루트이고, T1 점유 실패·NOT_CLAIMED는 작업 span이 없다.
+- 장애 후속 처리 작업의 `last_error`(DB)와 실패 로그에는 업무 예외 메시지가 그대로 남는다. Trace에는 넣지 않았다(§4.2).
+- 기존 HTTP SERVER span의 `http.url`에 경로 변수(장비·슬롯 ID 등)가 남는다(§4.2 E2E 점검 중 확인한 기존 동작, 작업 span에는 없음).
 - 남은 유휴 Trace의 약 76%는 장비 중단 수명주기 tick이다(업무 스케줄러라 유지).
 
 - Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
@@ -619,7 +753,7 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - 관리자 API의 HTTP span(`http.url`·`http.uri`)에는 경로 변수(deadLetterId 등)가 그대로 남는다. 다른 API의 경로 변수와 같은 기존 정책이며, 재처리 span에는 넣지 않았다.
 - 재처리 span이 끝난 뒤 DB 커밋이 실패하면 메시지는 재발행됐는데 행은 PENDING으로 남을 수 있다(기존 동작, §5.1).
 
-**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+**후속 개선 후보:** `SlotResultRetryTracingIntegrationTest` 간헐 실패 원인 검토, 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 작업별 생성 문맥 저장(나중에 확정된 예약의 SlotBooked Trace 연결, §4.2), NOT_CLAIMED 관측, 장애 후속 처리 전용 메트릭, 최대 재시도·영구 실패 정책, `last_error`·로그 민감 정보 점검, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 ## 12. 참고 자료
 
