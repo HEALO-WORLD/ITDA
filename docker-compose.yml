@@ -110,6 +110,10 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-remote-write-receiver"
+      # Exemplar(메트릭 샘플에 붙은 trace_id·span_id) 저장을 켠다. 꺼져 있으면 scrape·원격 쓰기로 받은 Exemplar를 버린다.
+      # Prometheus v3.15.1에서도 기능 플래그이며, 저장 한도는 prometheus*.yml의 storage.exemplars.max_exemplars로 정한다.
+      # Exemplar는 일반 label이 아니라 시계열 수는 늘지 않는다. 메모리 고정 크기 순환 버퍼 + WAL에 기록된다.
+      - "--enable-feature=exemplar-storage"
     ports:
       - "127.0.0.1:9090:9090"
     volumes:

@@ -14,6 +14,17 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
 
+    jsonData:
+      # 메트릭 그래프의 Exemplar(점)를 누르면 Tempo Trace로 이동하게 한다.
+      # name은 Exemplar의 label 이름과 같아야 하며, 출처마다 이름이 달라 두 개를 등록한다.
+      exemplarTraceIdDestinations:
+        # 앱(Spring Boot·Micrometer)이 붙이는 Exemplar: trace_id, span_id
+        - name: trace_id
+          datasourceUid: tempo
+        # Tempo Metrics Generator(Service Graph 히스토그램)가 붙이는 Exemplar: traceID
+        - name: traceID
+          datasourceUid: tempo
+
   # 분산 추적 데이터(Trace) 조회를 위한 Tempo 데이터소스
   - name: Tempo
 
