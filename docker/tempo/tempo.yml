@@ -63,8 +63,12 @@ metrics_generator:
       # 기존 Prometheus(같은 Compose 네트워크)로 보낸다. Prometheus는 --web.enable-remote-write-receiver가 켜져 있어야 받는다.
       # 앱 메트릭 수집(scrape)과는 별개 경로이며, 지표 이름(traces_service_graph_*)이 겹치지 않는다.
       - url: http://prometheus:9090/api/v1/write
-        # Exemplar 연동은 이번 변경 범위에 포함하지 않는다.
-        send_exemplars: false
+        # Service Graph 지연 히스토그램(_bucket)에 붙은 Exemplar(label 이름 traceID)를 함께 보낸다.
+        # Tempo 3.1.1은 이 값과 관계없이 원격 쓰기에서 Exemplar를 항상 보낸다(modules/generator/storage/config_util.go).
+        # 실제 동작과 맞추어 true로 적는다. 저장 여부는 Prometheus의 --enable-feature=exemplar-storage가 결정한다.
+        # Tempo는 히스토그램에만 Exemplar를 붙이고(카운터는 미지원), span ID 없이 trace ID만 담는다(앞자리 0은 생략될 수 있음).
+        # 버킷마다 수집 주기(15초) 안에 관측된 호출 하나의 trace ID만 보내므로 모든 호출이 Exemplar가 되지는 않는다.
+        send_exemplars: true
 
 overrides:
   defaults:

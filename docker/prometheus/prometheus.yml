@@ -1,6 +1,15 @@
 global:
   scrape_interval: 5s
 
+# Exemplar 저장 한도(전체 시계열 공용 순환 버퍼). Prometheus 기본값을 명시한다.
+# 꽉 차면 가장 오래된 Exemplar부터 덮어쓴다. 1개당 약 100바이트(공식 문서 기준)라 최대 약 10~20MB를 쓴다.
+# 앱(OpenMetrics scrape)과 Tempo(원격 쓰기)의 Exemplar가 같은 버퍼를 나눠 쓴다.
+# 실행 중 설정 재적재로 크기를 바꿀 수 있지만, 저장 기능 자체는 --enable-feature=exemplar-storage가 있어야 켜진다.
+# OpenMetrics 협상(scrape_protocols 기본값의 첫 순위)으로 앱의 Exemplar가 함께 수집된다. 별도 설정은 필요 없다.
+storage:
+  exemplars:
+    max_exemplars: 100000
+
 scrape_configs:
   - job_name: api-gateway
     metrics_path: /actuator/prometheus

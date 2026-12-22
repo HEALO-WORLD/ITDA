@@ -17,9 +17,10 @@
 8. [검증 결과](#8-검증-결과)
 9. [Grafana Tempo와 TraceQL 사용 방법](#9-grafana-tempo와-traceql-사용-방법)
 10. [Grafana Service Graph](#10-grafana-service-graph)
-11. [실행 환경별 설정](#11-실행-환경별-설정)
-12. [검증하지 못한 항목과 후속 개선](#12-검증하지-못한-항목과-후속-개선)
-13. [참고 자료](#13-참고-자료)
+11. [Prometheus Exemplar (메트릭 → Trace)](#11-prometheus-exemplar-메트릭--trace)
+12. [실행 환경별 설정](#12-실행-환경별-설정)
+13. [검증하지 못한 항목과 후속 개선](#13-검증하지-못한-항목과-후속-개선)
+14. [참고 자료](#14-참고-자료)
 
 ---
 
@@ -64,9 +65,10 @@ flowchart LR
     end
     E --> TEMPO[("Grafana Tempo 3.1.1<br/>보관 72h")]
     TEMPO --> GF[Grafana 13.2.4<br/>Tempo 데이터소스]
-    PROM[Prometheus] -- "/actuator/prometheus (기존 유지)" --> Apps
-    TEMPO -- "Service Graph 메트릭<br/>remote write (§10)" --> PROM
+    PROM["Prometheus<br/>Exemplar 저장(§11)"] -- "/actuator/prometheus<br/>OpenMetrics + Exemplar(trace_id·span_id)" --> Apps
+    TEMPO -- "Service Graph 메트릭 + Exemplar(traceID)<br/>remote write (§10·§11)" --> PROM
     GF -- "Service Graph 질의" --> PROM
+    GF -. "Exemplar trace_id·traceID → Trace 조회 (§11)" .-> TEMPO
 ```
 
 | 구성 요소 | 역할 | 설정 파일 |
@@ -74,8 +76,8 @@ flowchart LR
 | Micrometer Observation + Tracing(OTel bridge) | HTTP 서버·클라이언트, Feign, Kafka, `@Scheduled` 계측. 하나의 Observation이 **메트릭과 span을 함께** 만든다 | 각 서비스 `build.gradle`, `application.yml` |
 | OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 예외 메시지·스택트레이스 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
 | Grafana Tempo | Trace 저장·조회(TraceQL). 블록 보관 72시간. Metrics Generator로 Service Graph 메트릭을 만들어 Prometheus로 원격 쓰기(§10) | `docker/tempo/tempo.yml` |
-| Prometheus | 기존 앱 메트릭 수집 + Tempo 원격 쓰기 수신(`--web.enable-remote-write-receiver`, §10) | `docker-compose.yml`, `docker/prometheus/*.yml` |
-| Grafana | Tempo 데이터소스(uid `tempo`), Service Graph용 Prometheus 연결(`serviceMap.datasourceUid`) | `docker/grafana/provisioning/datasources/datasource.yml` |
+| Prometheus | 기존 앱 메트릭 수집 + Tempo 원격 쓰기 수신(`--web.enable-remote-write-receiver`, §10) + Exemplar 저장(`--enable-feature=exemplar-storage`, 최대 100,000개, §11) | `docker-compose.yml`, `docker/prometheus/*.yml` |
+| Grafana | Tempo 데이터소스(uid `tempo`), Service Graph용 Prometheus 연결(`serviceMap.datasourceUid`), Prometheus Exemplar → Tempo 연결(`exemplarTraceIdDestinations`, §11) | `docker/grafana/provisioning/datasources/datasource.yml` |
 
 Collector·Tempo는 업무 서비스의 `depends_on`에 넣지 않았습니다. 관측 시스템이 내려가도 업무 서비스의 기동과 요청 처리는 막히지 않습니다(§8.3에서 실행 확인).
 
@@ -650,6 +652,7 @@ DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다�
 - Trace ID로 바로 조회: 로그의 `[traceId-spanId]` 앞부분 32자리를 Explore의 `Trace ID` 검색에 입력
 - Tempo HTTP 포트(3200)는 호스트에 공개하지 않습니다. Grafana를 통해 조회합니다.
 - 서비스 관계 지도: Explore → Tempo → `Service Graph` 탭. 한계와 PromQL은 §10.4·§10.5를 봅니다.
+- 메트릭에서 Trace로: Explore → 데이터소스 **Prometheus** → Options의 **Exemplars** 켜기 → 그래프의 점을 눌러 Tempo Trace 열기(§11.7). 모든 요청이 점으로 남지는 않습니다.
 
 ### 9.2 자주 쓰는 TraceQL
 
@@ -753,7 +756,7 @@ flowchart LR
 | `max_active_series` | 3000 | 정상 상태 실측 174~203개, 이번 검증의 모든 장애 시나리오를 합쳐도 연결선 약 17개(×약 30개). 넘으면 §10.6처럼 동작 |
 | `peer_attributes` | Tempo 기본값 4개 + `spring.cloud.gateway.route.id` | 값을 지정하면 기본값을 **대체**하므로 기본값(Kafka·Redis 노드에 쓰임)을 그대로 함께 적었다. route id는 Gateway가 대상 서비스에 연결하지 못한 경우를 그리기 위해 추가(§10.4) |
 | `wait` / `max_items` | 기본값(10초 / 10000) | 짝 span을 기다리는 시간·대기 연결선 수 |
-| `send_exemplars` | false | Exemplar는 다음 단계에서 따로 다룬다 |
+| `send_exemplars` | false → **true**(§11) | Tempo 3.1.1은 이 값과 관계없이 Exemplar를 항상 보낸다(§11.2). 저장 여부는 Prometheus `exemplar-storage`가 정한다 |
 | 수집 주기 / 오래된 시계열 제거 | 기본값(15초 / 15분) | 15분 동안 호출이 없는 연결선은 생성기에서 지워졌다가 다시 호출되면 새로 생긴다(실측) |
 
 ### 10.2 생성되는 메트릭
@@ -768,7 +771,7 @@ flowchart LR
 - label은 `client`, `server`, `connection_type`, `le`, `__metrics_gen_instance`(값 `tempo`)뿐입니다. 상한 초과 시에만 `metric_overflow="true"`가 더해집니다.
 - `connection_type`: HTTP는 빈 값(Prometheus에서는 label이 없음), Kafka는 `messaging_system`, 상대 span 없이 만든 연결선은 `virtual_node`, DB·Redis는 `database`.
 - 연결선 1개당 약 29~31개 시계열(합계 1 + 실패 1 + 지연 히스토그램 server·client 각 14).
-- `traces_service_graph_unpaired_spans_total`은 **Tempo에는 없습니다**(Alloy·OTel connector 전용). 짝이 맞지 않아 버려진 span 수는 Tempo 자체 메트릭 `tempo_metrics_generator_processor_service_graphs_expired_edges{unmatched_span_kind}`에만 있고, 이 메트릭은 Prometheus가 수집하지 않습니다(Tempo 자체 수집은 이번 범위에서 제외, §12).
+- `traces_service_graph_unpaired_spans_total`은 **Tempo에는 없습니다**(Alloy·OTel connector 전용). 짝이 맞지 않아 버려진 span 수는 Tempo 자체 메트릭 `tempo_metrics_generator_processor_service_graphs_expired_edges{unmatched_span_kind}`에만 있고, 이 메트릭은 Prometheus가 수집하지 않습니다(Tempo 자체 수집은 이번 범위에서 제외, §13).
 
 **민감 정보·카디널리티 점검(실측):** 검증 후 Prometheus의 `traces_*` 전체 시계열 500개(오래된 것·상한 시험 포함)의 label 값은 서비스 이름 4개와 `user`, `Redis`, `Apache Kafka: <클러스터 ID>`, `connection_type` 3종, `le` 12개, `tempo`가 전부였습니다. UUID·traceId·환자명 표식·JWT 형태의 값은 0건입니다. 요청마다 달라지는 값은 label이 되지 않습니다.
 
@@ -881,7 +884,7 @@ count({__name__=~"traces_service_graph_.*"})
 | `docker/tempo/tempo.yml` 내용 | 단일 파일 bind mount라 `up -d`만으로는 **반영되지 않음** | 이번에는 hostname 변경으로 재생성되어 함께 반영된다. 이후 이 파일만 바꿀 때는 `up -d --no-deps --force-recreate tempo` |
 | `datasource.yml` 내용 | `up -d`로 Grafana가 **재생성되지 않음** | `POST /api/admin/provisioning/datasources/reload`(관리자) 또는 `docker compose restart grafana`. 대시보드·경보는 영향 없음(실측) |
 
-현재 `scripts/deploy.sh`는 `docker/`·`docker-compose*.yml` 변경 시 앱 5개를 다시 빌드하고 `up -d --no-build`를 실행합니다. 따라서 이번 변경에서 Prometheus·Tempo는 재생성되지만 **Grafana 데이터소스는 반영되지 않습니다.** 스크립트는 이번 범위에서 고치지 않았습니다(§12 후속 개선).
+현재 `scripts/deploy.sh`는 `docker/`·`docker-compose*.yml` 변경 시 앱 5개를 다시 빌드하고 `up -d --no-build`를 실행합니다. 따라서 이번 변경에서 Prometheus·Tempo는 재생성되지만 **Grafana 데이터소스는 반영되지 않습니다.** 스크립트는 이번 범위에서 고치지 않았습니다(§13 후속 개선).
 
 **배포 전 확인**
 
@@ -918,7 +921,188 @@ docker exec itda-prometheus wget -qO- http://tempo:3200/metrics | grep -E "remot
 
 **되돌리기(실측):** 세 파일을 이전 커밋으로 되돌리고 `up -d --no-build prometheus tempo` 후 Grafana 데이터소스를 다시 읽습니다. 로컬에서 실행한 결과 Prometheus는 같은 익명 볼륨으로 재생성되어 과거 메트릭이 그대로 조회됐고, Tempo 생성기는 꺼졌으며(`metrics-generator is not configured`), 원격 쓰기 수신은 404가 되었고, 데이터소스 `jsonData`는 `{}`로 돌아갔습니다. 예약 Saga와 Trace 수집은 정상이었습니다. 이미 저장된 `traces_*` 메트릭은 Prometheus 보관 기간(기본 15일)이 지나면 사라지고, Tempo 볼륨의 생성기 WAL(수백 KB)은 남아도 동작에 영향이 없습니다. 다시 적용하면 같은 diff로 복원됩니다(실측).
 
-## 11. 실행 환경별 설정
+## 11. Prometheus Exemplar (메트릭 → Trace)
+
+> **기준:** 2026-12-22, 로컬 격리 Compose 프로젝트(가상 데이터)에서 실행 검증. Spring Boot 4.1.2 · Micrometer 1.17.2 · Prometheus Java client 1.7.0 · Prometheus v3.15.1 · Grafana 13.2.4 · Tempo 3.1.1.
+> Grafana 화면에서 Exemplar를 눌러 Tempo Trace로 이동하는 동작은 2026-12-22 로컬 격리 환경에서 **수동으로 확인**했습니다(정상 요청·Feign 오류·Service Graph, §11.7). 운영(EC2) 환경은 검증하지 않았습니다.
+
+**검증 범위 요약**
+
+| 구분 | 내용 |
+|---|---|
+| 실행으로 확인 | 업무 메트릭 Exemplar → Tempo Trace 연결과 앱 Exemplar의 `span_id` 일치(§11.4), Service Graph Exemplar(`traceID`) → Trace 연결, 인프라성 Exemplar가 연결되지 않는 것, unsampled·Trace 전송 끔 동작, 순환 버퍼 덮어쓰기(임시 한도 100)와 Prometheus 재시작 후 WAL 복구, Tempo `send_exemplars: false`에서도 전송(3.1.1), Grafana 데이터소스 API의 Exemplar 데이터, 되돌리기·재적용(§11.8) |
+| 화면에서 수동 확인 | Grafana Explore에서 정상 요청 Exemplar → Tempo Trace 이동, Feign 오류 Exemplar → ERROR span 조회, Service Graph Exemplar(`traceID`) → Tempo Trace 이동(§11.7) |
+| 소스·문서로 판단 | Spring Boot Exemplar 자동 구성과 sampled 조건, Prometheus Java client의 Exemplar 선택 주기(7~70초), Tempo의 span ID 미포함·카운터 미지원·`send_exemplars` 강제, Exemplar 1개당 메모리 크기(공식 문서) |
+| 추정 | Exemplar 보관 기간(실측 유입 속도 ÷ 버퍼 크기, §11.6), 버퍼가 찼을 때 메모리 사용량 |
+| 로컬 1회 측정 | CPU·메모리·WAL·응답 시간 비교(§11.6). 운영 부하를 대표하지 않는다 |
+| 확인하지 않음 | 운영(EC2) 환경, 버퍼가 실제로 가득 찬 상태의 장시간 운영, 화면에서 연결되지 않는 Exemplar(actuator 등)를 눌렀을 때의 표시 |
+
+### 11.1 도입 배경과 개념
+
+경보·대시보드에서 응답 시간 증가나 오류를 보더라도 **어떤 요청이 느렸는지**는 메트릭만으로 알 수 없습니다. Exemplar는 메트릭 샘플(히스토그램 구간·카운터)에 그 값을 만든 요청 하나의 `trace_id`를 붙여 두는 OpenMetrics 기능입니다. Grafana에서 그래프 위 점(Exemplar)을 누르면 해당 Trace를 Tempo에서 엽니다.
+
+```text
+Grafana 메트릭(p95 상승·오류) → Exemplar 점 → trace_id → Tempo Trace → 느린·실패한 span 확인
+```
+
+| 구분 | 내용 |
+|---|---|
+| 메트릭 vs Trace | 메트릭은 label별 집계값(시계열), Trace는 요청 하나의 span 트리 |
+| Exemplar label vs 메트릭 label | Exemplar의 `trace_id`·`span_id`는 **시계열을 만들지 않는 부가 정보**다. 메트릭 label로 넣으면 요청마다 시계열이 생기지만, Exemplar는 시계열 수를 늘리지 않는다(실측 §11.6) |
+| 히스토그램과 Exemplar | 구간(`_bucket`)마다 Exemplar를 1개씩 둔다. 느린 요청은 높은 구간에 들어가 따로 남기 쉽다 |
+| 카운터·Timer `_count`와 Exemplar | 시계열마다 Exemplar 1개. 일정 시간마다 새 요청으로 바뀐다 |
+| 형식 | Exemplar는 **OpenMetrics 형식에만** 있다(`… # {span_id="…",trace_id="…"} 값 시각`). Prometheus text 형식(0.0.4)에는 없다 |
+| Exemplar 샘플링 vs Trace 샘플링 | Trace 샘플링은 요청을 기록할지, Exemplar 샘플링은 기록된(sampled) 요청 중 **어느 것을 메트릭에 대표로 붙일지**를 정한다. unsampled 요청은 Exemplar가 되지 않는다 |
+
+### 11.2 구현 방식 — 앱 Exemplar(A)와 Tempo Exemplar(B)
+
+```mermaid
+flowchart LR
+    subgraph A["A. 앱 Exemplar (trace_id, span_id)"]
+        APP["Spring Boot 앱<br/>Micrometer + LazyTracingSpanContext"] -- "OpenMetrics scrape(15초)" --> PROM
+    end
+    subgraph B["B. Tempo Exemplar (traceID)"]
+        TEMPO["Tempo Metrics Generator<br/>service-graphs 히스토그램"] -- "remote write" --> PROM
+    end
+    PROM[("Prometheus<br/>exemplar-storage<br/>순환 버퍼 100,000")] --> GF["Grafana Prometheus 데이터소스<br/>exemplarTraceIdDestinations"]
+    GF -- "trace_id / traceID → uid tempo" --> TQ[(Tempo Trace 조회)]
+```
+
+| 항목 | A. 앱 Exemplar | B. Tempo Exemplar |
+|---|---|---|
+| 대상 메트릭 | 기존 앱 메트릭(`http_server_requests`, Feign `http_client_requests`, Kafka, `@Scheduled`, 업무 Timer 등) | `traces_service_graph_request_{server,client}_seconds_bucket`(히스토그램만) |
+| label | `trace_id`, `span_id` | `traceID`(span ID 없음) |
+| 만드는 곳 | 메트릭을 기록하는 순간의 현재 span(Spring Boot 자동 구성) | Service Graph 연결선을 만든 span 쌍의 trace ID |
+| 선택 방식 | Prometheus Java client `ExemplarSampler`: 구간·시계열마다 1개, 최소 7초·최대 70초 보관, 90ms 간격 샘플링 | 구간마다 수집 주기(15초) 안에 관측된 호출 하나, 보낸 뒤 비움 |
+| 적용에 필요한 변경 | Prometheus 저장 기능 + Grafana `trace_id` 연결 | 위와 같음 + Grafana `traceID` 연결 |
+
+- **A는 앱 코드·설정 변경이 없습니다.** Spring Boot 4.1.2 `PrometheusExemplarsAutoConfiguration`이 `Tracer`가 있으면 `SpanContext`(`LazyTracingSpanContext`)를 자동 등록하고, 기본값 `management.tracing.exemplars.include=sampled-traces`로 **sampled span만** Exemplar로 씁니다(`all`은 Prometheus에서 거부). 앱은 이미 OpenMetrics 요청에 Exemplar를 내보내고 있었고, Prometheus v3.15.1의 기본 `scrape_protocols` 첫 순위가 `OpenMetricsText1.0.0`이라 이미 OpenMetrics로 수집하면서 **저장 기능이 꺼져 있어 버리고 있었습니다.**
+- **B의 실제 스위치는 Prometheus 저장 기능입니다.** Tempo 3.1.1은 `send_exemplars` 값과 관계없이 원격 쓰기에서 Exemplar를 항상 보냅니다(`modules/generator/storage/config_util.go`의 `output.SendExemplars = true`, 실측: `false`일 때도 `prometheus_remote_storage_exemplars_total` 증가). 설정 파일은 실제 동작에 맞춰 `true`로 적었습니다. 이 동작은 **Tempo 3.1.1에서 소스와 실행으로 확인한 것**이며 다른 버전은 확인하지 않았습니다. Tempo 버전을 바꿀 때는 `send_exemplars`가 실제로 적용되는지 다시 확인합니다. span ID가 없는 것은 Tempo 히스토그램 Exemplar가 trace ID만 저장하기 때문이며(`modules/generator/registry/histogram.go`의 `histogramExemplar`), 정상 동작입니다. Tempo는 trace ID의 **앞자리 0을 생략**해 31자리로 보낼 수 있으나(`pkg/util/traceid.go`), Tempo 조회는 같은 Trace를 돌려줍니다(실측). 로그 등 다른 곳에서 검색할 때는 앞에 0을 붙입니다.
+- Grafana Service Graph **화면**은 Exemplar를 쓰지 않습니다. B는 Explore에서 Service Graph PromQL을 조회할 때 보입니다.
+- Span Metrics 프로세서는 추가하지 않았습니다(A가 같은 메트릭을 이미 다룸).
+
+### 11.3 변경한 설정
+
+| 파일 | 변경 | 이유 |
+|---|---|---|
+| `docker-compose.yml` | Prometheus에 `--enable-feature=exemplar-storage` 추가(기존 3개 인자 유지) | v3.15.1에서도 기능 플래그. 없으면 scrape·원격 쓰기로 받은 Exemplar를 버린다 |
+| `docker/prometheus/prometheus.yml`, `prometheus.app.yml` | `storage.exemplars.max_exemplars: 100000` | 기본값을 명시. IDE 실행·컨테이너 실행 모두 같은 값 |
+| `docker/grafana/provisioning/datasources/datasource.yml` | Prometheus 데이터소스 `exemplarTraceIdDestinations`: `trace_id`·`traceID` → uid `tempo` | label 이름이 출처마다 달라 두 개를 등록. 기존 데이터소스·uid·Tempo `serviceMap`은 그대로 |
+| `docker/tempo/tempo.yml` | `send_exemplars: true` | 실제 동작(항상 전송)과 설정 표기를 맞춤 |
+
+앱 코드, `application.yml`, 대시보드, 경보 규칙, 샘플링, Span 수집 제외 정책은 바꾸지 않았습니다.
+
+**저장 방식:** 전체 시계열이 함께 쓰는 고정 크기 **순환 버퍼**(메모리)이며 가득 차면 가장 오래된 Exemplar부터 덮어씁니다. 받은 Exemplar는 WAL에도 기록되어 **재시작 시 WAL 범위만큼 복구**됩니다. 메트릭 보관 기간(기본 15일)과 달리 Exemplar 보관 기간은 버퍼 크기 ÷ 유입 속도로 정해지며, Tempo Trace 보관 기간 72시간보다 훨씬 짧습니다(§11.6).
+
+### 11.4 메트릭별 지원 범위(실측)
+
+Exemplar의 trace를 Tempo 원본 JSON(`/api/v2/traces/{id}`)으로 조회해 **span이 실제로 있는지**로 판정했습니다(없는 trace도 HTTP 200과 빈 `trace`를 돌려주므로 상태 코드로 판단하지 않음).
+
+| 분류 | 표본(정상 Saga 1건 + Gateway 조회 5건 후 5분 구간) | Tempo에 있음 | 원인 |
+|---|---|---|---|
+| 업무: HTTP 서버·Feign·Gateway·Kafka 발행/소비·업무 스케줄러 | 39개 | **39 (100%)**, `span_id`도 모두 일치 | — |
+| Tempo Service Graph 히스토그램 | 25개 | **25 (100%)** | span ID 없음(정상) |
+| actuator(`/actuator/health`·`/prometheus`) 요청 | 66개 | 0 | 수집 제외 정책(§7.3)으로 Trace를 보내지 않음 |
+| eureka-server의 모든 메트릭 | 59개 | 0 | eureka-server는 Trace 전송을 끔(§12 환경변수 표) |
+| Gateway → Eureka 호출 | 8개 | 0 | Eureka 호출 span 제외(§7.3) |
+| Outbox 폴링 작업(`tasks_scheduled_execution{code_function="publish"}`) | 10개 | 0 | 폴링 루트 span 제외(§7.3) |
+| `outbox_publish_wait`, `slot_event_dwell` | 6개 | 0 | 발행 span이 끝난 뒤 폴링 span 문맥에서 기록(`OutboxPublisher`의 `recordWait`·`recordDwell`) |
+
+- Feign 시간 초과 시나리오(Exemplar 53개: 업무 11개·Service Graph 6개 모두 연결, actuator·Eureka 36개는 연결 안 됨)와 DLT·재처리·장애 후속 처리 시나리오(업무 21개 100%)도 같은 결과였습니다.
+- `span_id`는 같은 관측의 span을 가리킵니다: HTTP 서버 → SERVER, Feign·Gateway 클라이언트 → CLIENT, Kafka 소비·발행 → CONSUMER·PRODUCER, 스케줄러 → 작업 span.
+- **연결되지 않는 Exemplar는 기능 실패가 아니라 Trace를 일부러 보내지 않는 대상입니다.** 업무 메트릭은 모두 연결되었고, 비율은 표본 구간의 트래픽 구성에 따라 달라집니다. 업무 API만 보려면 PromQL에서 `uri!~"/actuator.*"`, `application!="eureka-server"`처럼 걸러 냅니다.
+- 기존 대시보드 "응답 시간 p95·p99" 패널은 actuator 요청까지 합산하므로 Exemplar를 켜면 연결되지 않는 점이 섞입니다. 대시보드는 이번에 바꾸지 않았습니다(Explore에서 확인).
+
+### 11.5 시나리오별 결과(실측)
+
+| 시나리오 | 결과 |
+|---|---|
+| 정상 조회·Saga | `CONFIRMED`, Trace 21 span·4개 서비스 유지. HTTP·Feign·Kafka Exemplar로 업무 Trace 조회 |
+| 느린 요청(institution 8초 정지) | Gateway 7.9초 요청이 `le="8.59"` 구간의 Exemplar로 남아 해당 Trace 조회 |
+| **Feign 시간 초과** | 의뢰 생성 503. `http_client_requests{error="SocketTimeoutException", http_status_code="CLIENT_ERROR"}` 시계열의 Exemplar → Tempo의 **ERROR CLIENT span**. 같은 Trace가 referral `/api/v1/referrals`(503) 2.1초 구간 Exemplar에도 있음 |
+| Kafka 소비 실패·DLT·재처리 | `slot-commands process`(ERROR)·DLT 소비 Exemplar 연결. 재처리 Span Link(최초 실패 Trace) 유지 |
+| 장애 후속 처리 | `processReadyTasks` Exemplar 7개 연결, 작업 span의 Span Link 유지. 단 **실제 작업을 처리한 회차 Trace는 Exemplar로 선택되지 않았다**(카운터 Exemplar는 7~70초마다 1개) |
+| unsampled(Gateway 샘플링 0, 임시 설정) | 조회 11건·Saga 1건의 메트릭은 증가, Gateway·institution·referral 업무 Exemplar **0개** |
+| Trace 전송 끔(institution, 임시 설정) | Exemplar는 생김(2개), Tempo에는 Trace 없음 |
+| Prometheus 재시작 | 재시작 전 Exemplar 2,353개가 재시작 후에도 모두 조회됨(WAL 복구), 같은 볼륨 |
+| 저장 한도 초과(임시 한도 100) | 저장 개수 100 고정, 가장 최근 약 65초만 남음(오래된 것부터 덮어씀), 경고 로그 없음 |
+| Tempo 재시작 | Exemplar가 가리키는 Trace 12개 모두 조회 |
+| 되돌리기·재적용 | §11.8 |
+
+**한계:** 모든 요청이 Exemplar가 되지 않습니다. 같은 구간·시계열의 요청 중 하나만 남고, 느린 요청이 항상 선택된다는 보장은 없습니다(실측에서는 높은 구간에 남음). 오류 요청은 `error`·`status` label이 달라 별도 시계열이 되므로, 오류 시계열의 Exemplar는 오류 요청입니다.
+
+### 11.6 자원 사용량(로컬 실측)
+
+**측정 조건:** STEP 5와 같은 절차(안정화 60초 → 유휴 300초 → 부하 300초: 2초마다 Gateway 조회, 30초마다 Saga, 각 150건·10건), `docker stats` 8초 간격, 1회 측정. 변경 전·후 모두 같은 격리 환경이지만 변경 후 측정은 Prometheus·Tempo 재생성 직후였고, 그 사이 시나리오 검증으로 head 시계열 구성이 달라졌습니다.
+
+| 항목 | 변경 전 | 변경 후 |
+|---|---|---|
+| Prometheus CPU 평균(유휴/부하) | 0.54% / 0.52% | 0.66% / 0.76% |
+| Prometheus RSS(측정 시작 → 부하 후) | 114 → 125 MB | 129 → 140 MB |
+| Prometheus heap 사용(Go) | 38~44 MB | 48~65 MB |
+| Exemplar 유입(유휴 300초 / 부하 300초) | 0 | 1,176개(약 3.9/s) / 2,501개(약 8.3/s) |
+| 저장 Exemplar / Exemplar 보유 시계열(측정 끝) | 0 | 6,805 / 621 |
+| Prometheus WAL 증가(10분) | +1.19 MB | +1.42 MB |
+| Tempo CPU 평균(유휴/부하) | 0.78% / 0.79% | 0.86% / 0.90% |
+| 일반 메트릭 label 중 trace·span 관련 | 없음 | **없음**(시계열 증가 없음) |
+| Gateway 조회 p50/p95 | 16.4 / 22.5 ms | 20.6 / 30.1 ms |
+| Saga p50/p95 | 53.0 / 89.5 ms | 62.2 / 379.5 ms |
+
+- **Exemplar 비용은 메모리·WAL에 생기고 시계열 수에는 생기지 않습니다.** RSS·heap 차이(+10~20 MB)에는 head 시계열 구성 차이와 재생성 직후 상태가 섞여 있어 Exemplar 비용만 분리하지 못했습니다. 공식 문서 기준(1개 약 100바이트, `span_id`가 있으면 더 큼)으로는 10만 개가 찼을 때 약 10~20 MB로 **추정**합니다. WAL 증가 차이(+0.23 MB/10분)도 같은 이유로 참고값입니다.
+- **보관 기간(추정):** 측정 유입 속도로 10만 개 버퍼는 유휴 약 7시간, 이번 부하(0.5건/초) 약 3.3시간 분량입니다. 버퍼가 실제로 가득 찰 때까지 운영하지는 않았습니다(한도 초과 동작은 임시 한도 100으로 확인). 유입의 상당 부분은 actuator·Eureka·폴링 등 연결되지 않는 Exemplar입니다.
+- Docker 메모리 수치는 Prometheus 재생성으로 페이지 캐시가 비어 비교하지 않았습니다. 변경 후 Tempo는 재시작·Trace 조회 직후 유휴 구간 초반 약 510 MiB(한도 512 MiB, OOM·재시작 없음)였다가 238~292 MiB로 내려갔습니다. Exemplar와의 관련은 확인하지 못했으며 Tempo 메모리 한도 재평가 후속 과제에 포함합니다.
+- 응답 시간 차이는 측정 편차로 보고 성능 저하로 판단하지 않습니다. 변경 후 Saga p95는 첫 1건(379.5 ms, 직전 재생성된 Gateway·institution)이고 나머지 9건은 50~106 ms였습니다. Exemplar는 요청 경로에 관여하지 않습니다(기록은 앱이 이미 하고 있었고, 변경은 Prometheus 저장뿐).
+
+### 11.7 Grafana에서 조회하는 방법
+
+1. Grafana(`http://localhost:3000`) → **Explore** → 데이터소스 **Prometheus**
+2. 질의 입력란 아래 **Options**에서 **Exemplars**를 켠다(Type은 Range)
+3. 예시 PromQL, 시간 범위 **Last 15 minutes ~ 1 hour**:
+
+```text
+# 업무 API 응답 시간 p95 (actuator 제외)
+histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="referral-service", uri="/api/v1/referrals"}[5m])))
+
+# Feign 호출(오류 시계열 포함)
+sum by (http_url, error) (rate(http_client_requests_seconds_count{application="referral-service"}[5m]))
+
+# Feign 시간 초과만(오류 시계열이라 Exemplar는 오류 요청)
+sum by (http_url, error) (rate(http_client_requests_seconds_count{application="referral-service", error="SocketTimeoutException"}[5m]))
+
+# Service Graph 연결선 지연 p95 (Tempo Exemplar, label traceID)
+histogram_quantile(0.95, sum by (le) (rate(traces_service_graph_request_server_seconds_bucket{client="referral-service", server="slot-service"}[5m])))
+```
+
+4. 그래프 위 점(Exemplar)에 마우스를 올리면 `trace_id`(또는 `traceID`)와 Tempo로 가는 링크가 보인다. 링크를 누르면 Tempo Trace가 열린다.
+5. 연결되지 않는 점(Tempo에서 "trace not found")은 §11.4의 제외 대상인지 확인한다.
+
+**화면 확인 결과(2026-12-22, 로컬 격리 환경, 가상 데이터, 수동 확인)**
+
+| 확인 항목 | 질의 | Exemplar trace ID | 결과 |
+|---|---|---|---|
+| 정상 요청 | 위 업무 API p95 | `c56ecc4e2fa60999d9ad70222e644e93`(예약 Saga, 21 span·4개 서비스) | Exemplar에서 Tempo Trace로 이동 성공 |
+| Feign 오류 | 위 Feign 시간 초과 질의 | `f38137a8ef5011d3594e68cf5e906c41`(institution 정지 중 의뢰, 503) | ERROR CLIENT span(`SocketTimeoutException`) 조회 성공 |
+| Service Graph | `traces_service_graph_request_server_seconds_bucket{client="referral-service", server="institution-service"}` p95 | `c56ecc4e2fa60999d9ad70222e644e93`(`traceID`, span ID 없음) | Exemplar에서 Tempo Trace로 이동 성공 |
+
+같은 trace ID가 Prometheus `query_exemplars`와 Grafana `/api/ds/query` 결과에도 있었고, Tempo 원본 조회에서 span 수와 오류 span을 확인했습니다. 연결되지 않는 Exemplar를 화면에서 눌렀을 때의 표시는 확인하지 않았습니다.
+
+API로 확인하려면 `GET /api/v1/query_exemplars?query=<PromQL>&start=<초>&end=<초>`(Prometheus)를 쓰고, `trace_id`로 Tempo `/api/v2/traces/<id>`를 조회해 span 수가 0보다 큰지 봅니다.
+
+### 11.8 배포와 되돌리기
+
+| 바뀐 파일 | 반영 방법 |
+|---|---|
+| `docker-compose.yml`(Prometheus 인자) | `up -d`에서 Prometheus **재생성**. 익명 볼륨은 그대로 다시 연결(실측: 볼륨 ID 동일, 기준 질의 결과 동일) |
+| `prometheus*.yml` | 재생성 때 함께 반영(이후 이 파일만 바꿀 때는 재시작 필요. 수명 주기 API는 꺼져 있음) |
+| `datasource.yml` | Grafana는 재생성되지 않음 → `POST /api/admin/provisioning/datasources/reload` 또는 `docker compose restart grafana` |
+| `tempo.yml` | 표기만 바뀌고 동작은 같음(항상 전송). 반영하려면 `up -d --no-deps --force-recreate tempo` |
+
+- 적용 순서: ① Prometheus 재생성 → ② Grafana 데이터소스 재적재 → ③ (선택) Tempo 재생성. `docker compose down`·`-v`는 쓰지 않습니다. **`down` 뒤 `up`을 하면 Prometheus가 새 익명 볼륨으로 시작**합니다(격리 환경을 `down` 뒤 다시 올렸을 때 새 익명 볼륨이 생기는 것을 확인).
+- 배포 후 확인: `docker inspect itda-prometheus --format '{{json .Mounts}} {{.Args}}'`(같은 볼륨, `exemplar-storage` 인자), Prometheus `/metrics`의 `prometheus_tsdb_exemplar_max_exemplars`가 100000이고 `prometheus_tsdb_exemplar_exemplars_in_storage`가 늘어나는지, Grafana 데이터소스 API의 Prometheus `jsonData`에 `exemplarTraceIdDestinations` 2개가 있는지, 경보 규칙 6개·대시보드 3개 유지.
+- **운영 적용 시 주의 — Tempo 메모리:** 로컬 측정에서 Tempo를 재생성하고 Trace를 조회한 직후 약 3분 동안 메모리가 **약 510 MiB**까지 올라갔습니다(컨테이너 한도 512 MiB). OOM·재시작은 없었고 이후 238~292 MiB로 내려갔지만 한도에 거의 닿았습니다. Exemplar와의 관련은 확인하지 못했습니다. 이번 변경에서 512 MiB 한도는 바꾸지 않았으며, **운영 배포 전에 Tempo 메모리 한도와 자원 사용량을 다시 평가**합니다(§13 후속 개선). 운영에서는 Tempo 재생성(③)이 필수가 아니므로, 재평가 전에는 생략해 재시작 직후 메모리 증가를 피할 수 있습니다. 재생성했다면 `docker stats itda-tempo`로 메모리와 재시작 여부를 확인합니다.
+- **되돌리기(실측):** 5개 파일을 이전 커밋으로 되돌리고 Prometheus·Tempo 재생성, Grafana 데이터소스 재적재. 결과: 같은 익명 볼륨, 기준 질의 결과 동일, `max_exemplars 0`·`query_exemplars` 빈 결과, Prometheus `jsonData` `{}`, Tempo `serviceMap` 유지, Saga `CONFIRMED`, Service Graph 정상. 다시 적용하면 같은 diff로 복원되고 WAL에 남은 Exemplar(7,491개)가 다시 조회되었습니다.
+
+## 12. 실행 환경별 설정
 
 | 환경변수 | 기본값(application.yml) | 로컬 IDE 실행 | Docker 실행(`docker-compose.app.yml`) |
 |---|---|---|---|
@@ -941,7 +1125,7 @@ docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --no-deps -
 docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentelemetry-collector:0.166.0 validate --config=/c.yaml
 ```
 
-## 12. 검증하지 못한 항목과 후속 개선
+## 13. 검증하지 못한 항목과 후속 개선
 
 **검증하지 못한 항목**
 
@@ -956,6 +1140,7 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - `SlotResultRetryTracingIntegrationTest`(Kafka 재시도 추적, §4.2 이전부터 있던 테스트) 간헐 실패: §4.2 작업 중 기존 테스트 묶음 실행에서 1번, 재시도 시도 수가 기대값 4 대신 5로 실패했다. 같은 테스트 단독 2회와 referral 전체 실행(1,340개)에서는 통과했다. **원인은 확정하지 못했고** 테스트는 수정하지 않았다. 후속으로 재현 조건(병렬 실행·Kafka 컨테이너 공유·타이밍)을 검토한다
 - 운영 샘플링 비율
 - Service Graph(§10): Grafana 화면 렌더링(Grafana API로 데이터소스 설정과 같은 PromQL 결과까지만 확인), `openapi-*` route 가상 노드(로컬에서 403), `equipment-availability` Kafka 연결선(이번 E2E에서 미발생), 실제 발행 span이 있는 Kafka 재시도의 짝 맞춤(소스 분석), 긴 Prometheus 중단 시 원격 쓰기 보존 한도, 운영 트래픽에서의 자원 사용량, `down` 뒤 `up` 시 Prometheus 익명 볼륨 교체(Compose 동작, 실행하지 않음)
+- Prometheus Exemplar(§11): 운영(EC2) 환경, 화면에서 연결되지 않는 Exemplar(actuator 등)를 눌렀을 때의 표시, 10만 개 버퍼가 실제로 가득 찬 상태의 보관 시간(유입 속도로 추정만 함), Exemplar만의 메모리 비용(다른 요인과 분리하지 못함), 운영 트래픽에서의 유입 속도와 자원 사용량
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
@@ -971,12 +1156,15 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - 재처리 span이 끝난 뒤 DB 커밋이 실패하면 메시지는 재발행됐는데 행은 PENDING으로 남을 수 있다(기존 동작, §5.1).
 - Service Graph는 span ERROR와 짝이 맞은 부모-자식 span만 센다. 업무 4xx·처리된 5xx, Feign 시간 초과, Eureka에서 빠진 대상 호출, Kafka 소비 실패 다수는 실패로 보이지 않고, Span Link는 반영되지 않는다(§10.4).
 - Grafana Service Graph 화면은 같은 서비스 쌍의 HTTP·Kafka 연결선을 하나로 합친다(§10.3). Tempo 재시작 직후 첫 수집 주기의 호출은 `increase()`에서 빠질 수 있다(§10.6).
+- Exemplar는 요청 일부만 대표로 남고(§11.5), actuator·Eureka·Outbox 폴링·`outbox_publish_wait`·`slot_event_dwell`의 Exemplar는 Tempo에 없는 Trace를 가리킨다(§11.4). Exemplar 보관은 순환 버퍼 크기에 묶여 수 시간 수준이며, Trace 보관(72시간)·메트릭 보관(15일)보다 짧다(§11.6). Tempo Exemplar의 trace ID는 앞자리 0이 생략될 수 있다(§11.2).
 
-**후속 개선 후보:** `SlotResultRetryTracingIntegrationTest` 간헐 실패 원인 검토, 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 작업별 생성 문맥 저장(나중에 확정된 예약의 SlotBooked Trace 연결, §4.2), NOT_CLAIMED 관측, 장애 후속 처리 전용 메트릭, 최대 재시도·영구 실패 정책, `last_error`·로그 민감 정보 점검, Prometheus Exemplar, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+**후속 개선 후보:** `SlotResultRetryTracingIntegrationTest` 간헐 실패 원인 검토, 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 작업별 생성 문맥 저장(나중에 확정된 예약의 SlotBooked Trace 연결, §4.2), NOT_CLAIMED 관측, 장애 후속 처리 전용 메트릭, 최대 재시도·영구 실패 정책, `last_error`·로그 민감 정보 점검, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
 **Service Graph(§10) 후속 개선 후보:** 배포 스크립트가 Tempo·Grafana 설정 파일 변경을 반영하도록 개선(현재는 bind mount 내용 변경 시 재생성·데이터소스 재적재가 되지 않음), Prometheus 데이터를 named volume으로 전환(익명 볼륨은 `down` 뒤 새 볼륨으로 바뀜), Tempo 자체 메트릭 수집(`expired_edges`·원격 쓰기 실패·상한 초과 관측. 단, 기존 `서비스 다운` 경보가 모든 `up`을 대상으로 하므로 경보 범위를 함께 검토), 상한 초과(`metric_overflow`) 경보, span-metrics 프로세서, Feign CLIENT span의 가상 노드 속성(`peer.service`) 보완, Tempo 메모리 한도 재평가(운영 트래픽 측정 후).
 
-## 13. 참고 자료
+**Prometheus Exemplar(§11) 후속 개선 후보:** Outbox 대기·체류 메트릭(`outbox_publish_wait`·`slot_event_dwell`)을 발행 span 문맥 안에서 기록하도록 수정(현재는 폴링 문맥이라 Exemplar가 제외된 Trace를 가리킴, 별도 이슈), actuator·Eureka Exemplar로 인한 버퍼 소모 검토(운영 유입 속도 측정 후 `max_exemplars` 재검토), 대시보드 패널의 Exemplar 표시(actuator 제외 질의와 함께), 앱·Tempo Exemplar label 이름 통일(`trace_id_label_name`) 검토, 운영 샘플링 비율을 정할 때 Exemplar 감소 영향 함께 검토, **운영 배포 전 Tempo 메모리 한도(512 MiB)와 자원 사용량 재평가**(변경 후 재시작 직후 약 510 MiB 관측, §11.8).
+
+## 14. 참고 자료
 
 - [Spring Boot — Tracing](https://docs.spring.io/spring-boot/reference/actuator/tracing.html)
 - [Micrometer Tracing](https://docs.micrometer.io/tracing/reference/)
@@ -988,4 +1176,10 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - [Grafana Tempo — Service graphs](https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/)
 - [Grafana Tempo — Metrics-generator 설정](https://grafana.com/docs/tempo/latest/configuration/#metrics-generator)
 - [Prometheus — 명령행 옵션(`--web.enable-remote-write-receiver`)](https://prometheus.io/docs/prometheus/latest/command-line/prometheus/)
+- [Prometheus — 기능 플래그(`exemplar-storage`)](https://prometheus.io/docs/prometheus/latest/feature_flags/)
+- [Prometheus — 설정(`storage.exemplars`)](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+- [Prometheus — Exemplar 조회 API](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-exemplars)
+- [Spring Boot — 메트릭(Prometheus Exemplar)](https://docs.spring.io/spring-boot/reference/actuator/metrics.html)
+- [Grafana — Prometheus 데이터소스 설정(Exemplars)](https://grafana.com/docs/grafana/latest/datasources/prometheus/configure/)
+- [OpenMetrics — Exemplars](https://github.com/prometheus/OpenMetrics/blob/main/specification/OpenMetrics.md#exemplars)
 - [W3C Trace Context](https://www.w3.org/TR/trace-context/)
