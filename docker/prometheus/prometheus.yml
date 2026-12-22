@@ -1,5 +1,5 @@
 global:
-  scrape_interval: 15s
+  scrape_interval: 5s
 
 # Exemplar 저장 한도(전체 시계열 공용 순환 버퍼). Prometheus 기본값을 명시한다.
 # 꽉 차면 가장 오래된 Exemplar부터 덮어쓴다. 1개당 약 100바이트(공식 문서 기준)라 최대 약 10~20MB를 쓴다.
