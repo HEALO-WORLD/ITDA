@@ -924,17 +924,18 @@ docker exec itda-prometheus wget -qO- http://tempo:3200/metrics | grep -E "remot
 ## 11. Prometheus Exemplar (메트릭 → Trace)
 
 > **기준:** 2026-12-22, 로컬 격리 Compose 프로젝트(가상 데이터)에서 실행 검증. Spring Boot 4.1.2 · Micrometer 1.17.2 · Prometheus Java client 1.7.0 · Prometheus v3.15.1 · Grafana 13.2.4 · Tempo 3.1.1.
-> **Grafana 화면에서 Exemplar 점을 눌러 Tempo로 이동하는 동작은 아직 확인하지 않았습니다**(§11.7 수동 확인 절차). 운영(EC2) 환경도 검증하지 않았습니다.
+> Grafana 화면에서 Exemplar를 눌러 Tempo Trace로 이동하는 동작은 2026-12-22 로컬 격리 환경에서 **수동으로 확인**했습니다(정상 요청·Feign 오류·Service Graph, §11.7). 운영(EC2) 환경은 검증하지 않았습니다.
 
 **검증 범위 요약**
 
 | 구분 | 내용 |
 |---|---|
 | 실행으로 확인 | 업무 메트릭 Exemplar → Tempo Trace 연결과 앱 Exemplar의 `span_id` 일치(§11.4), Service Graph Exemplar(`traceID`) → Trace 연결, 인프라성 Exemplar가 연결되지 않는 것, unsampled·Trace 전송 끔 동작, 순환 버퍼 덮어쓰기(임시 한도 100)와 Prometheus 재시작 후 WAL 복구, Tempo `send_exemplars: false`에서도 전송(3.1.1), Grafana 데이터소스 API의 Exemplar 데이터, 되돌리기·재적용(§11.8) |
+| 화면에서 수동 확인 | Grafana Explore에서 정상 요청 Exemplar → Tempo Trace 이동, Feign 오류 Exemplar → ERROR span 조회, Service Graph Exemplar(`traceID`) → Tempo Trace 이동(§11.7) |
 | 소스·문서로 판단 | Spring Boot Exemplar 자동 구성과 sampled 조건, Prometheus Java client의 Exemplar 선택 주기(7~70초), Tempo의 span ID 미포함·카운터 미지원·`send_exemplars` 강제, Exemplar 1개당 메모리 크기(공식 문서) |
 | 추정 | Exemplar 보관 기간(실측 유입 속도 ÷ 버퍼 크기, §11.6), 버퍼가 찼을 때 메모리 사용량 |
 | 로컬 1회 측정 | CPU·메모리·WAL·응답 시간 비교(§11.6). 운영 부하를 대표하지 않는다 |
-| 확인하지 않음 | Grafana 화면의 Exemplar 점 표시와 클릭 이동, 운영(EC2) 환경, 버퍼가 실제로 가득 찬 상태의 장시간 운영 |
+| 확인하지 않음 | 운영(EC2) 환경, 버퍼가 실제로 가득 찬 상태의 장시간 운영, 화면에서 연결되지 않는 Exemplar(actuator 등)를 눌렀을 때의 표시 |
 
 ### 11.1 도입 배경과 개념
 
@@ -1065,12 +1066,25 @@ histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{a
 # Feign 호출(오류 시계열 포함)
 sum by (http_url, error) (rate(http_client_requests_seconds_count{application="referral-service"}[5m]))
 
+# Feign 시간 초과만(오류 시계열이라 Exemplar는 오류 요청)
+sum by (http_url, error) (rate(http_client_requests_seconds_count{application="referral-service", error="SocketTimeoutException"}[5m]))
+
 # Service Graph 연결선 지연 p95 (Tempo Exemplar, label traceID)
 histogram_quantile(0.95, sum by (le) (rate(traces_service_graph_request_server_seconds_bucket{client="referral-service", server="slot-service"}[5m])))
 ```
 
-4. 그래프 위 점(Exemplar)에 마우스를 올리면 `trace_id`(또는 `traceID`)와 **Query with Tempo** 링크가 보인다. 누르면 오른쪽에 Tempo Trace가 열린다.
+4. 그래프 위 점(Exemplar)에 마우스를 올리면 `trace_id`(또는 `traceID`)와 Tempo로 가는 링크가 보인다. 링크를 누르면 Tempo Trace가 열린다.
 5. 연결되지 않는 점(Tempo에서 "trace not found")은 §11.4의 제외 대상인지 확인한다.
+
+**화면 확인 결과(2026-12-22, 로컬 격리 환경, 가상 데이터, 수동 확인)**
+
+| 확인 항목 | 질의 | Exemplar trace ID | 결과 |
+|---|---|---|---|
+| 정상 요청 | 위 업무 API p95 | `c56ecc4e2fa60999d9ad70222e644e93`(예약 Saga, 21 span·4개 서비스) | Exemplar에서 Tempo Trace로 이동 성공 |
+| Feign 오류 | 위 Feign 시간 초과 질의 | `f38137a8ef5011d3594e68cf5e906c41`(institution 정지 중 의뢰, 503) | ERROR CLIENT span(`SocketTimeoutException`) 조회 성공 |
+| Service Graph | `traces_service_graph_request_server_seconds_bucket{client="referral-service", server="institution-service"}` p95 | `c56ecc4e2fa60999d9ad70222e644e93`(`traceID`, span ID 없음) | Exemplar에서 Tempo Trace로 이동 성공 |
+
+같은 trace ID가 Prometheus `query_exemplars`와 Grafana `/api/ds/query` 결과에도 있었고, Tempo 원본 조회에서 span 수와 오류 span을 확인했습니다. 연결되지 않는 Exemplar를 화면에서 눌렀을 때의 표시는 확인하지 않았습니다.
 
 API로 확인하려면 `GET /api/v1/query_exemplars?query=<PromQL>&start=<초>&end=<초>`(Prometheus)를 쓰고, `trace_id`로 Tempo `/api/v2/traces/<id>`를 조회해 span 수가 0보다 큰지 봅니다.
 
@@ -1126,7 +1140,7 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - `SlotResultRetryTracingIntegrationTest`(Kafka 재시도 추적, §4.2 이전부터 있던 테스트) 간헐 실패: §4.2 작업 중 기존 테스트 묶음 실행에서 1번, 재시도 시도 수가 기대값 4 대신 5로 실패했다. 같은 테스트 단독 2회와 referral 전체 실행(1,340개)에서는 통과했다. **원인은 확정하지 못했고** 테스트는 수정하지 않았다. 후속으로 재현 조건(병렬 실행·Kafka 컨테이너 공유·타이밍)을 검토한다
 - 운영 샘플링 비율
 - Service Graph(§10): Grafana 화면 렌더링(Grafana API로 데이터소스 설정과 같은 PromQL 결과까지만 확인), `openapi-*` route 가상 노드(로컬에서 403), `equipment-availability` Kafka 연결선(이번 E2E에서 미발생), 실제 발행 span이 있는 Kafka 재시도의 짝 맞춤(소스 분석), 긴 Prometheus 중단 시 원격 쓰기 보존 한도, 운영 트래픽에서의 자원 사용량, `down` 뒤 `up` 시 Prometheus 익명 볼륨 교체(Compose 동작, 실행하지 않음)
-- Prometheus Exemplar(§11): **Grafana 화면에서 Exemplar 점 표시와 눌러서 Tempo로 이동하는 동작**(Grafana 데이터소스 API로 Exemplar 데이터 프레임과 label까지만 확인. 링크는 화면에서 만들어진다), 10만 개 버퍼가 실제로 가득 찬 상태의 보관 시간(유입 속도로 추정만 함), Exemplar만의 메모리 비용(다른 요인과 분리하지 못함), 운영 트래픽에서의 유입 속도와 자원 사용량
+- Prometheus Exemplar(§11): 운영(EC2) 환경, 화면에서 연결되지 않는 Exemplar(actuator 등)를 눌렀을 때의 표시, 10만 개 버퍼가 실제로 가득 찬 상태의 보관 시간(유입 속도로 추정만 함), Exemplar만의 메모리 비용(다른 요인과 분리하지 못함), 운영 트래픽에서의 유입 속도와 자원 사용량
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
