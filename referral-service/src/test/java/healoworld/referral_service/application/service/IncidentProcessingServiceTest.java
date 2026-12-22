@@ -24,9 +24,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import io.micrometer.tracing.Tracer;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -107,7 +109,9 @@ class IncidentProcessingServiceTest {
                 transactionManager,
                 Duration.ofMinutes(5),
                 Duration.ofMinutes(1),
-                CLOCK
+                CLOCK,
+                // 관측 없음(Tracer 빈 없음): 업무 동작만 검증한다. span 검증은 IncidentProcessingTracingTest
+                new StaticListableBeanFactory().getBeanProvider(Tracer.class)
         );
     }
 
