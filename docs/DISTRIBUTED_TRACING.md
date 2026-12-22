@@ -16,9 +16,10 @@
 7. [불필요한 Trace 수집 개선](#7-불필요한-trace-수집-개선)
 8. [검증 결과](#8-검증-결과)
 9. [Grafana Tempo와 TraceQL 사용 방법](#9-grafana-tempo와-traceql-사용-방법)
-10. [실행 환경별 설정](#10-실행-환경별-설정)
-11. [검증하지 못한 항목과 후속 개선](#11-검증하지-못한-항목과-후속-개선)
-12. [참고 자료](#12-참고-자료)
+10. [Grafana Service Graph](#10-grafana-service-graph)
+11. [실행 환경별 설정](#11-실행-환경별-설정)
+12. [검증하지 못한 항목과 후속 개선](#12-검증하지-못한-항목과-후속-개선)
+13. [참고 자료](#13-참고-자료)
 
 ---
 
@@ -64,14 +65,17 @@ flowchart LR
     E --> TEMPO[("Grafana Tempo 3.1.1<br/>보관 72h")]
     TEMPO --> GF[Grafana 13.2.4<br/>Tempo 데이터소스]
     PROM[Prometheus] -- "/actuator/prometheus (기존 유지)" --> Apps
+    TEMPO -- "Service Graph 메트릭<br/>remote write (§10)" --> PROM
+    GF -- "Service Graph 질의" --> PROM
 ```
 
 | 구성 요소 | 역할 | 설정 파일 |
 |---|---|---|
 | Micrometer Observation + Tracing(OTel bridge) | HTTP 서버·클라이언트, Feign, Kafka, `@Scheduled` 계측. 하나의 Observation이 **메트릭과 span을 함께** 만든다 | 각 서비스 `build.gradle`, `application.yml` |
 | OpenTelemetry Collector | 수신 → 메모리 보호 → 민감 URL 정리 → 예외 메시지·스택트레이스 정리 → 배치 → Tempo 전송 | `docker/otel/otel-collector.yml` |
-| Grafana Tempo | Trace 저장·조회(TraceQL). 블록 보관 72시간 | `docker/tempo/tempo.yml` |
-| Grafana | Tempo 데이터소스(uid `tempo`) | `docker/grafana/provisioning/datasources/datasource.yml` |
+| Grafana Tempo | Trace 저장·조회(TraceQL). 블록 보관 72시간. Metrics Generator로 Service Graph 메트릭을 만들어 Prometheus로 원격 쓰기(§10) | `docker/tempo/tempo.yml` |
+| Prometheus | 기존 앱 메트릭 수집 + Tempo 원격 쓰기 수신(`--web.enable-remote-write-receiver`, §10) | `docker-compose.yml`, `docker/prometheus/*.yml` |
+| Grafana | Tempo 데이터소스(uid `tempo`), Service Graph용 Prometheus 연결(`serviceMap.datasourceUid`) | `docker/grafana/provisioning/datasources/datasource.yml` |
 
 Collector·Tempo는 업무 서비스의 `depends_on`에 넣지 않았습니다. 관측 시스템이 내려가도 업무 서비스의 기동과 요청 처리는 막히지 않습니다(§8.3에서 실행 확인).
 
@@ -101,6 +105,7 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 | Kafka 발행·소비 | `spring.kafka.template/listener.observation-enabled: true`로 PRODUCER·CONSUMER span 생성, 헤더로 전파 | 기본값은 false라 각 서비스에서 켬 |
 | **Outbox** | 이벤트 저장 시 `OutboxTraceListener`(`@PrePersist`)가 현재 context를 `trace_parent` 컬럼에 기록 → `OutboxPublisher`가 발행할 때 이를 부모로 `outbox publish` span을 열고 Kafka로 전파 | DB 트랜잭션과 Kafka 발행 사이의 시간 차가 있어도 같은 Trace로 이어진다 |
 | `@Scheduled` 작업 | 실행마다 새 루트 span(`task <bean>.<method>`) | Boot `ScheduledTasksObservationAutoConfiguration` |
+| **장애 후속 처리** | 장애 INSERT 때 `EquipmentIncidentTraceListener`가 `trace_parent` 저장 → 스케줄러 회차 span 아래 작업별 `incident task process` span이 이를 **Link**로 참조(부모 아님) | §4.2 |
 
 **Outbox 부모 결정 보완(이번 PR):** `trace_parent`가 없거나 형식이 잘못된 경우, `Propagator.extract()`는 **현재 context(= 스케줄러 실행 span)**를 부모로 삼습니다(`OtelPropagator#extract` → W3C 추출 실패 시 `Context.current()` 유지). 스케줄러 span은 §7에서 Tempo 전송을 제외하므로, 그대로 두면 발행 span이 부모 없는 조각이 됩니다. 그래서 부모를 정하는 동안만 `tracer.withSpan(null)`로 현재 span을 비워서 다음과 같이 동작하게 했습니다.
 
@@ -174,6 +179,121 @@ W3C `traceparent` 헤더(`00-<traceId 32자리>-<부모 spanId 16자리>-<flags>
 - 응답 전에 연결이 끊기면 JDK `HttpURLConnection`이 요청을 내부에서 한 번 더 보낸다(GET·POST 모두, Feign 버전과 무관한 기존 동작). CLIENT span은 Feign 시도 단위라 1개이고, 상대는 요청을 2번 받을 수 있다.
 - 운영(EC2) 환경은 검증하지 않았다.
 
+### 4.2 장애 후속 처리와 장애 등록 Trace 연결 (Span Link)
+
+**문제:** 장비 장애가 등록되면 referral의 `equipment-events process`가 장애(`p_equipment_incidents`)와 후속 처리 작업(`p_incident_referrals`, PENDING)을 저장하고, 실제 예약 차단·의뢰 재조정·이력·알림은 5초 간격 스케줄러(`IncidentProcessingScheduler`)가 처리합니다. 스케줄러는 `@Scheduled` 실행마다 **새 루트 Trace**를 열고 DB에는 Trace 정보가 없어서, 후속 처리 Trace에서 장애 등록 Trace를 찾을 수 없었습니다. 또 한 회차가 여러 작업을 처리해도 Trace에는 회차 span 하나뿐이라 **작업별 결과(성공·실패·잠금 상실)가 보이지 않았습니다**.
+
+**검토한 방법**
+
+| 방식 | 판단 |
+|---|---|
+| 장애 등록 문맥을 작업 처리의 **부모**로 사용 | 한 회차(scheduler span)가 여러 장애를 처리하므로 부모를 하나로 정할 수 없다. 재시도가 며칠 이어지면 원본 Trace가 계속 늘어나고, 72h 보관이 지나면 부모 없는 조각이 남는다(§5.1과 같은 이유) |
+| 작업(`p_incident_referrals`)마다 생성 문맥 저장(C안) | 작업이 만들어지는 경로가 2개(장애 이벤트, 나중에 확정된 예약)라 저장 지점·컬럼이 늘어난다. 이번 범위에서 제외(후속 이슈) |
+| **장애(`p_equipment_incidents`)에 등록 문맥 1개 저장 + 작업 span을 회차 span의 자식으로 만들고 장애 문맥을 Link(A안 + P2, 채택)** | 스케줄러 Trace와 기존 전송 정책은 그대로이고, 작업별 span이 생기며, 장애 등록 Trace로 Link 이동이 가능하다 |
+
+**Trace 구조**
+
+```text
+[변경 전]
+Trace A (장애 등록): http post /api/v1/equipment-downtimes → … → equipment-events send → equipment-events process(span S)
+Trace B (스케줄러 회차): task incidentProcessingScheduler.processReadyTasks      ← 작업별 span 없음, A와 연결 없음
+
+[변경 후]
+Trace A: (같음) ……………… equipment-events process(span S) ─┐   DB: p_equipment_incidents.trace_parent = 00-A-S-03
+Trace B: task incidentProcessingScheduler.processReadyTasks   │
+           ├ incident task process (link → A/S) ◀──────────────┘   작업 1 (outcome·result_code)
+           └ incident task process (link → A2/S2)                  작업 2 (다른 장애면 그 장애의 등록 문맥)
+Trace C: 실패 후 1분 뒤 재시도 회차 → incident task process (link → A/S)   ← 재시도마다 새 Trace, Link는 같은 장애 문맥
+```
+
+작업이 만들어지는 경로는 두 가지이며, 어느 쪽이든 Link는 **장애 등록 문맥**을 가리킵니다.
+
+1. 장애 이벤트 소비(`EquipmentDowntimeStartedConsumer` → `register()` → `createPendingReferrals()`): 장애 INSERT 때 저장한 `equipment-events process` span.
+2. 장애 등록 뒤 확정된 예약(`SlotResultService` → `linkConfirmedReservation()`): 작업은 SlotBooked 처리 Trace에서 만들어지지만, 작업별 생성 문맥은 저장하지 않으므로 Link는 이 경우에도 장애 등록 문맥이다(SlotBooked Trace로는 이동할 수 없음).
+
+Kafka 재시도로 장애 이벤트가 다시 소비되면 `register()`가 기존 장애를 돌려주므로 저장값은 **첫 시도**의 consumer span으로 남습니다(덮어쓰지 않음).
+
+**구현 요점**
+
+- **저장:** `EquipmentIncidentTraceListener`(`@PrePersist`, `OutboxTraceListener`와 같은 방식)가 장애 INSERT 때 현재 span 문맥을 `Propagator`로 `traceparent` 문자열로 만들어 `trace_parent`(varchar 55)에 넣습니다. baggage·tracestate는 저장하지 않습니다. 형식 검사는 §5.1과 같은 규칙(version `00`, 소문자 hex, 0 ID 거부)이며, DLT와 함께 쓰도록 `global/tracing/TraceParent`로 옮겼습니다(`DeadLetterTraceParent`는 이를 호출, 동작·테스트 동일). 문맥이 없거나 Tracer가 없거나 변환이 실패하면 NULL로 저장하고 장애 등록은 그대로 진행합니다. 컬럼은 `updatable=false`이고 엔티티 메서드도 값이 없을 때만 기록합니다. 기존 행은 NULL로 둡니다(backfill 없음).
+- **조회:** 스케줄러가 처리 대상 작업 ID 목록을 얻은 뒤(비어 있지 않을 때만) **회차당 1번** `findIncidentTraceParents(taskIds)`(작업 ⋈ 장애, `trace_parent IS NOT NULL`)로 작업 ID → 장애 문맥을 읽습니다. 읽기 전용 별도 트랜잭션이고 업무 트랜잭션(T1·T2·T3)과 섞이지 않습니다. 조회가 실패하면 경고 로그(예외 클래스 이름만)를 남기고 **Link 없이** 기존대로 처리합니다. 빈 회차는 이 조회를 하지 않습니다. N+1 없음.
+- **작업 span:** `IncidentProcessingService.processWithTraceLink(taskId, traceParent)`가 T1(작업 점유 + PROCESSING 커밋)에 **성공한 뒤에만** `incident task process` span을 엽니다(`IncidentTaskTracing`). 부모는 현재 span(회차 span)으로 명시하고, 장애 문맥은 Micrometer 공개 API(`Span.Builder.addLink`)로 **시작 전에** Link로만 붙입니다. 저장값은 부모로 쓰지 않습니다. span을 연 동안 `tracer.withSpan`으로 scope를 열어 T2 안의 로그 MDC는 작업 span ID를 갖고, 끝나면 회차 span 문맥·MDC로 돌아갑니다. 점유하지 못한 작업(NOT_CLAIMED)과 빈 회차는 span을 만들지 않습니다.
+- **결과 기록(커밋 결과 기준):**
+
+| 결과 | 작업 span | 상태 | 속성 |
+|---|---|---|---|
+| NOT_CLAIMED | 없음 | — | — |
+| SUCCEEDED (T2 커밋 후) | 있음 | UNSET | `incident.task.outcome=SUCCEEDED`, `incident.task.result_code=<RESCHEDULE_REQUIRED·ALREADY_BLOCKED·SKIPPED_*>` |
+| FAILED (T3 커밋 후) | 있음 | ERROR | `incident.task.outcome=FAILED`, `incident.task.failure_kind=<RETRYABLE·DATA_INCONSISTENCY·UNDECIDED_STATE>` |
+| LEASE_LOST (`markSucceeded`·`markFailed` 0건) | 있음 | UNSET | `incident.task.outcome=LEASE_LOST` |
+| 예상하지 못한 예외(T3 자체 실패 등) | 있음 | ERROR | 없음(예외는 그대로 던짐) |
+
+- **ERROR 표시:** Micrometer `Span`에서 상태를 ERROR로 만드는 공개 API는 `error(Throwable)`뿐입니다. 업무 예외를 그대로 넘기면 예외 메시지(입력값·DB 오류 문구)와 cause가 기록되므로, **고정 문구만 가진 합성 예외** `IncidentTaskTracing.Signal`(cause·스택 없음)을 넘깁니다. Trace의 `exception.type`은 `...IncidentTaskTracing.Signal`이고, 실제 실패 종류는 `incident.task.failure_kind`로 봅니다. 업무 예외 매핑·`last_error` 기록은 바꾸지 않았습니다. 메시지는 Collector(§6.5)에서 다시 `redacted`가 됩니다.
+- **span 상태 관찰:** Micrometer `OtelSpan.end()`는 상태가 UNSET이면 OK로 바꾸는 코드가 있지만, Spring Boot 전체 컨텍스트 통합 테스트와 로컬 E2E의 Tempo 원본 JSON에서 SUCCEEDED·LEASE_LOST 작업 span은 **UNSET**으로 저장되었습니다(회차 span은 Boot 스케줄러 Observation이 OK로 남김).
+- **속성 제한:** 위 3개 키와 고정 값만 씁니다. 작업·장애·의뢰·예약·장비·기관 ID, 환자명, `last_error`, 예외 메시지, claim 종류는 넣지 않습니다. 새 메트릭은 없습니다.
+- **관측 실패 격리:** span 생성·Link 변환·scope·결과 기록·종료의 예외는 모두 잡고 업무 결과를 바꾸지 않습니다. 업무 메서드는 관측 실패 때문에 다시 실행되지 않고(각 1회), 관측 예외가 업무 예외를 덮어쓰지 않습니다. span은 정상·예외 경로 모두 `finally`에서 닫습니다.
+
+**바꾸지 않은 것:** T1(점유 + PROCESSING 커밋) · T2(차단·상태·이력·알림) · T3(실패 기록) 트랜잭션 경계, 조건부 UPDATE·`locked_until` 펜싱·잠금 순서, `markSucceeded()` 0건 → T2 롤백, `markFailed()` 0건 → 다른 워커 보호, PROCESSING 만료 재점유, FAILED 재시도(1분 뒤), 이력·알림 중복 방지, 스케줄러 주기(5초)·배치 크기(50), 점유 쿼리.
+
+**한계**
+
+- T1(점유) 자체가 예외로 실패하면 작업 span이 생기기 전이라 회차 span에서만 보입니다(기존과 같음).
+- NOT_CLAIMED(다른 워커가 먼저 점유)는 span이 없어 Trace에서 보이지 않습니다.
+- Tempo 보관 기간(72h)이 지난 장애는 Link는 남지만 Link 대상 Trace 상세가 열리지 않을 수 있습니다. sampled=false 문맥도 Link로 남지만 원본은 수집되지 않았습니다.
+- 작업별 생성 문맥(나중에 확정된 예약의 SlotBooked Trace)은 저장하지 않습니다.
+- 기존 행(NULL)·형식이 틀린 값은 Link 없이 작업 span만 만듭니다.
+
+**비용**
+
+- DB: 비어 있지 않은 회차마다 읽기 쿼리 1번(작업 ID `IN` 목록, 최대 배치 크기 50, PK·FK 조인). 빈 회차는 추가 쿼리 0번. 장애 INSERT에 varchar(55) 1개.
+- span: 점유에 성공한 작업 1건마다 span 1개(재시도마다 1개). 빈 회차는 늘지 않는다(§7.4의 유휴 측정값에 영향 없음).
+
+**DB 변경과 적용 방법**
+
+```sql
+-- referral_db. 파일: referral-service/src/main/resources/db/manual/equipment_incident_trace_parent.sql
+ALTER TABLE p_equipment_incidents ADD COLUMN IF NOT EXISTS trace_parent varchar(55);   -- nullable, 기본값·인덱스 없음
+```
+
+- §5.1과 같은 절차입니다: `SET LOCAL lock_timeout = '3s'`, `IF NOT EXISTS`로 반복 실행 안전, 데이터 변경 없음. ① 수동 SQL 적용 → ② 파일 끝 확인 쿼리로 `character varying(55)`·`is_nullable = YES`·기본값 없음 확인 → ③ 앱 배포.
+- **롤백:** 이전 버전 앱으로만 되돌리고 컬럼은 지우지 않습니다. 이전 버전은 이 컬럼을 모르므로 새 장애를 NULL로 저장하고 정상 처리합니다(로컬 E2E로 확인).
+
+**검증 결과**
+
+자동화 테스트(referral, Testcontainers PostgreSQL·Kafka):
+
+| 테스트 | 개수 | 확인 내용 |
+|---|---|---|
+| `TraceParentTest` | 16 | 공용 파서: 유효값 해석, null·빈 값·version·대문자·0 ID·flags·길이·구분자 거부(예외 없음), sampled 비트 |
+| `EquipmentIncidentTraceListenerTest` | 7 | 현재 span 저장(sampled·unsampled), baggage·tracestate 미저장, span·Tracer·Propagator 없음 → NULL, 전파기 오류값·예외 → NULL, 처음 값 유지 |
+| `EquipmentIncidentTraceParentSchemaTest` | 3 | 기존 행이 있는 이전 테이블에 2회 적용, 이전 INSERT 성공, 잠금 대기 3초 `55P03`, 엔티티 매핑 일치 |
+| `EquipmentIncidentTraceParentIntegrationTest` | 10 | 실제 INSERT에 consumer span 저장, span 없으면 NULL, 중복 이벤트가 값·`updated_at`을 바꾸지 않음, NULL 유지, 동시 등록(5회 반복), 작업별 일괄 조회(기존 NULL 장애 제외) |
+| `IncidentProcessingTracingTest` | 23 | 부모·Link·T2 중 현재 span, 결과별 상태·속성, NOT_CLAIMED·점유 예외 span 없음, DB 오류 메시지 미노출, Tracer 없음·생성·scope·기록 실패 시 업무 1회·결과 동일 |
+| `IncidentProcessingSchedulerTraceLinkTest` | 4 | 빈 회차·작업 조회 실패 시 문맥 조회 0번, 회차당 1번 조회 후 작업마다 자기 장애 문맥 전달, 문맥 조회 실패 시 모든 작업을 Link 없이 1번씩 처리 |
+| `IncidentProcessingScheduledTracingIntegrationTest` | 8 | 실제 `@Scheduled` + Kafka: 한 회차 2개 장애(같은 회차 부모, 장애별 Link, MDC), FAILED → 재시도, PROCESSING 만료 재점유, 잠금 상실 롤백, 나중에 확정된 예약, 작업 생성 일부 실패 후 Kafka 재시도(첫 시도 문맥 유지), 기존 NULL, 유휴 |
+
+- 기존 테스트는 생성자 인자(`ObjectProvider<Tracer>`)와 스케줄러 호출 메서드 이름만 바꿨고, 검증 조건은 줄이지 않았습니다.
+- referral 전체 테스트(2026-12-21): 1,340개 통과, 실패·건너뜀 0(이전 1,269개 + 새 테스트 71개). DLT 재처리(§5.1)·Kafka 재시도 추적 테스트를 포함합니다.
+- 변이 확인: ① 저장 제거, ② `addLink` 제거, ③ scope 제거, ④ 회차 조회를 빈 Map으로 바꾸기를 각각 넣으면 새 테스트가 실패합니다(①: 통합 6·8건, 리스너 3건 / ②: 통합 6건, 단위 2건 / ③: 통합 1건(MDC), 단위 3건 / ④: 통합 6건, 스케줄러 단위 2건).
+
+로컬 E2E(2026-12-21, 격리 Compose 프로젝트, 가상 데이터, Gateway 경유 실제 API, 실제 스케줄러):
+
+| 시나리오 | 결과 |
+|---|---|
+| DB 적용 | 이전 버전 앱 실행 중 수동 SQL 2회 적용(2회차 `already exists, skipping`), 기존 장애 행 NULL 유지 |
+| 기존 NULL 장애 | 이전 버전에서 만든 PENDING 작업을 새 버전이 처리: 회차 span 아래 작업 span 1개, Link 없음, `SUCCEEDED`·`RESCHEDULE_REQUIRED` |
+| 신규 장애 2건 연속 등록 | DB `trace_parent` = 각 장애 Trace의 `equipment-events process` span(traceId·spanId 일치, flags `03`). 한 회차 Trace에 작업 span 2개, 각각 자기 장애로 Link |
+| 업무 결과 | 예약 `BLOCKED`, 의뢰 `NEEDS_RESCHEDULE`, 이력(`RESERVATION_BLOCKED`) 1건, 재조정 알림 1건(의뢰별) |
+| 실패·재시도 | 의뢰를 가상으로 PENDING으로 바꿔 `RETRYABLE` 실패 2회 → CONFIRMED로 되돌린 뒤 성공. 시도마다 다른 Trace 3개, 실패 span `ERROR`·`failure_kind=RETRYABLE`·`exception.type=...Signal`, 성공 span UNSET, 세 span 모두 같은 장애 문맥으로 Link |
+| TraceQL | `{ link:traceID = "<장애 Trace>" }` 재시도 포함 3건, `{ link:spanID = "<consumer span>" }` 1건, FAILED·`status = error` 조건 각각 실패 회차 2건 |
+| 정상 예약 Saga | `CONFIRMED`, span 21개, 4개 서비스, 루트 1개, 부모 없는 span 0개 |
+| Prometheus | `tasks_scheduled_execution_seconds{code_function="processReadyTasks"}` 유지, 새 incident 메트릭 0개 |
+| 유휴 65초 | `p_equipment_incidents` seq·idx scan 변화 0(회차 조회 없음), 작업 span 0개, 회차 루트 span은 기존대로 수집 |
+| 민감 정보 | 작업 Trace JSON에 UUID·환자 표식·`last_error` 문구·한글 0건 |
+| 롤백 | 이전 이미지(스케줄러 켬)로 되돌림: 새 장애 `trace_parent` NULL로 저장, 작업 정상 처리(작업 span 없음, 변경 전 구조), 컬럼 유지 |
+
+참고(관찰): Tempo 검색 결과의 traceID는 앞자리 0을 빼고 돌려줄 수 있습니다(`0a94…` → `a94…`). 방금 끝난 Trace는 검색에 몇 초 늦게 나타날 수 있어, 존재 여부는 Trace ID 직접 조회의 span 수로 판단했습니다.
+
 ## 5. DLT Consumer 계측 개선
 
 **문제:** DLT 전용 리스너 팩토리(`deadLetterListenerContainerFactory`)는 Boot 기본 팩토리가 아니라 직접 만든 팩토리라 `observation-enabled`가 적용되지 않았습니다. 실패 메시지가 DLT로 이동하는 데까지만 Trace에 보였고, **DLT 소비와 저장 구간은 보이지 않았습니다.**
@@ -188,6 +308,96 @@ factory.setRecordInterceptor(mdcRecordInterceptor);   // 로그 MDC에 eventId·
 Boot의 `ConcurrentKafkaListenerContainerFactoryConfigurer`로 설정을 통째로 적용하지 않은 이유는, `ack-mode`·`auto-startup` 등 DLT 팩토리의 기존 동작(기본 ack mode BATCH, 10초 간격 무한 재시도 오류 처리)까지 바뀌기 때문입니다.
 
 **결과(실행 검증):** `slot-results process(ERROR) → slot-results-dlt send → slot-results-dlt process`가 하나의 Trace로 이어지고, DLT 저장 테이블(`p_dead_letter_events`)에도 저장됩니다. slot의 `slot-commands-dlt`도 같은 결과입니다.
+
+### 5.1 DLT 재처리와 최초 실패 Trace 연결 (Span Link)
+
+**문제:** 관리자가 실패 메시지를 재처리(`POST /api/v1/{slot|referral}-dead-letters/{id}/reprocess`)하면 새 관리자 요청 Trace에서 원본 토픽으로 다시 발행됩니다. DLT 저장 행에는 Trace 정보가 없어서, **재처리 Trace에서 최초 실패 Trace를 찾을 방법이 없었습니다**(DB 행의 eventId로 로그를 거꾸로 찾아야 했음).
+
+**왜 부모가 아니라 Span Link인가**
+
+| 방식 | 문제 |
+|---|---|
+| 저장한 traceparent를 재처리의 **부모**로 사용 | 관리자 요청(Gateway → 서비스) Trace가 끊긴다. 최초 실패가 며칠 전이면 몇 일짜리 Trace 하나가 되고, Tempo 보관 기간(72h)이 지나 원본이 지워지면 부모 없는 조각이 남는다 |
+| 재발행 메시지에 원래 traceparent를 그대로 실음 | 위와 같음. 또 재처리로 생긴 재소비·재-DLT가 최초 Trace에 섞여 구분이 어렵다 |
+| **관리자 요청을 부모로 두고 최초 실패를 Link** (채택) | 재처리 Trace는 관리자 요청부터 재소비까지 온전하고, 최초 실패 Trace는 Link로 이동 가능. 원본이 보관 기간을 넘겨 지워져도 재처리 Trace는 그대로 남는다 |
+
+**Trace 구조**
+
+```text
+[변경 전]
+Trace A (최초 실패): slot-commands process(ERROR) → slot-commands-dlt send → slot-commands-dlt process(DB 저장)
+Trace B (관리자 재처리): http post .../reprocess → slot-commands send → slot-commands process      ← A와 연결 정보 없음
+
+[변경 후]
+Trace A: (같음) ……………………… slot-commands-dlt send(span S) ─┐  DB: trace_parent = 00-A-S-01
+Trace B: http post .../reprocess (SERVER)                      │
+         └ dead-letter reprocess (INTERNAL, link → A/S) ◀──────┘
+             └ slot-commands send → slot-commands process (재소비. 다시 실패하면 → slot-commands-dlt send(span S2) → 새 DLT 행 trace_parent = 00-B-S2-..)
+Trace C: 두 번째 재처리 → dead-letter reprocess (link → B/S2)   ← 재-DLT가 반복되면 Link가 사슬로 이어진다
+```
+
+**구현 요점(slot·referral 동일)**
+
+- **저장:** `DeadLetterConsumer`가 DLT 레코드의 `traceparent` 헤더를 `p_dead_letter_events.trace_parent`에 그대로 저장합니다. spring-kafka가 DLT 발행 때 이 헤더를 지우고 새로 넣으므로(`KafkaRecordSenderContext`) 값은 **DLT send span**을 가리킵니다. 헤더가 없거나 2개 이상이거나 형식이 틀리면(version `00`만, 소문자 hex, 전부 0인 ID 거부) NULL로 저장하고 DLT 저장은 그대로 진행합니다(`DeadLetterTraceParent`). baggage·tracestate는 저장하지 않습니다.
+- **재처리:** 행 잠금·PENDING 확인 뒤 재발행 구간만 `dead-letter reprocess` span으로 감쌉니다(`DeadLetterReprocessTracing`). Micrometer 공개 API(`Span.Builder.addLink`)로 **시작 전에** Link를 붙이고, 부모는 현재 span(관리자 요청)으로 명시합니다. 저장한 값은 부모로도, 전파기 fallback으로도 쓰지 않습니다. 재발행 메시지의 `traceparent`는 Kafka Observation이 재처리 span 기준으로 새로 넣습니다.
+- **sampled:** flags 전체가 아니라 sampled 비트(최하위 비트)로 판단합니다(`01`·`03` → true, `00`·`02` → false). sampled=false인 문맥도 Link로 남깁니다(OTel SDK는 유효한 ID면 sampled 여부와 무관하게 Link를 유지). 다만 그 원본 Trace는 수집되지 않았으므로 Link를 따라가도 열리지 않습니다.
+- **속성:** `dead_letter.original_topic`만 남기고, 값이 각 서비스의 DLT 원본 토픽 목록(slot: `slot-commands`, referral: `slot-results`·`equipment-events`)에 있을 때만 붙입니다. deadLetterId·eventId·관리자 ID는 span 속성·메트릭 태그로 쓰지 않습니다. 새 메트릭은 없습니다.
+- **실패 처리:** span 생성·Link 변환이 실패해도 span 없이 기존대로 재발행합니다(관측 실패가 재처리를 막지 않음). 재발행 실패(타임아웃·인터럽트 포함)면 span을 ERROR로 끝내고 기존 예외(`DEAD_LETTER_REPUBLISH_FAILED`, 503)를 그대로 던집니다. Tracer 빈이 없거나 tracing이 꺼진 환경에서는 기존과 같이 동작합니다.
+- **바꾸지 않은 것:** ADMIN 검사, 비관적 잠금, PENDING 검사, 15초 발행 타임아웃, 트랜잭션, 재시도·BackOff·ACK, 멱등성, DLT 중복 방지, 예외 매핑, 응답 DTO(`DeadLetterDetailResponse`).
+
+**의미와 한계**
+
+- `REPROCESSED`는 **Kafka 재발행 성공**을 뜻합니다. 원래 Consumer의 업무 처리 성공은 뜻하지 않습니다. 재소비 결과는 재처리 Trace의 `... process` span 상태(또는 새 DLT 행)로 확인합니다.
+- 재처리 span은 재발행이 끝나면 닫히고, DB 커밋(`REPROCESSED` 기록)은 그 뒤입니다. 재발행 성공 후 커밋이 실패하면 메시지는 이미 발행됐는데 행은 `PENDING`으로 남을 수 있습니다(변경 전부터 있던 동작. 재소비는 Consumer 멱등성으로 처리). 이때 Trace에는 재처리 span이 정상(UNSET)으로 보입니다.
+- 거부된 요청(403·404·409)은 재처리 span을 만들지 않습니다(관리자 요청 SERVER span만 남음).
+- Tempo 보관 기간은 72시간입니다. 최초 실패가 그보다 오래됐으면 Link는 남지만 원본 Trace는 열리지 않습니다. 기존 행(NULL)과 형식이 틀린 값은 Link 없이 재처리됩니다.
+- 재발행 실패 시 관리자 요청 SERVER span은 503 응답이어도 UNSET입니다(예외를 `@ExceptionHandler`가 처리하는 기존 동작). 실패는 하위 `dead-letter reprocess` span의 ERROR로 확인합니다.
+
+**DB 변경과 적용 방법**
+
+```sql
+-- slot_db, referral_db 각각. 파일: */src/main/resources/db/manual/dead_letter_trace_parent.sql
+ALTER TABLE p_dead_letter_events ADD COLUMN IF NOT EXISTS trace_parent varchar(55);   -- nullable, 기본값·인덱스 없음
+```
+
+- 모든 환경이 `ddl-auto: update`라 새 버전 앱이 기동하며 같은 컬럼을 추가합니다. 그래도 **배포 전에 운영자가 수동 SQL을 먼저 적용**합니다: ADD COLUMN은 메타데이터만 바꾸지만 ACCESS EXCLUSIVE 락을 잠깐 잡으므로, 앱 기동 중 긴 트랜잭션 뒤에서 대기하며 다른 쿼리를 막는 상황을 피하려는 것입니다.
+- 스크립트는 `SET LOCAL lock_timeout = '3s'`로 대기를 제한합니다. 시간 초과(SQLSTATE `55P03`)면 아무것도 바뀌지 않으니 잠시 후 다시 실행합니다. `IF NOT EXISTS`라 반복 실행해도 안전합니다.
+- 적용 순서: ① slot_db·referral_db에 수동 SQL 적용 → ② 결과 확인 쿼리(파일 끝)로 `character varying(55)`, `is_nullable = YES`, 기본값 없음 확인 → ③ 앱 배포.
+- 기존 행은 NULL로 남습니다(backfill 없음).
+- **롤백 호환:** 이전 버전 앱은 이 컬럼을 모르고 INSERT 컬럼 목록에서도 빼므로, 컬럼이 있는 DB에서 그대로 동작합니다. 롤백 때는 앱만 되돌리고 **컬럼은 지우지 않습니다**(Flyway 등 스키마 관리 도구는 도입하지 않음).
+- 검증: `DeadLetterTraceParentSchemaTest`(기존 행이 있는 이전 버전 테이블에 2회 적용, 이전 버전 INSERT 성공, 인덱스 수 불변, 다른 트랜잭션이 행을 잠근 상태에서 약 3초 뒤 `55P03`로 실패하고 변경 없음, 엔티티 매핑과 컬럼 정의 일치).
+
+**검증 결과**
+
+자동화 테스트(Testcontainers Kafka·PostgreSQL, 서비스별):
+
+| 테스트 | slot | referral | 확인 내용 |
+|---|---|---|---|
+| `DeadLetterTraceParentTest` | 27 | 27 | 유효·누락·중복 헤더, 형식·길이·0 ID, flags 00·01·02·03·80·ff·fe의 sampled 판단 |
+| `DeadLetterReprocessTracingTest` | 20 | 20 | 부모 = 현재 span, Link = 저장 문맥, 발행 실패·타임아웃·인터럽트(플래그 유지), 403·404·409 span 없음, Tracer 없음·NOOP, span 생성 실패 시 재발행 1회, Context 복원 |
+| `DeadLetterReprocessTracingIntegrationTest` | 6 | 3 | 실제 HTTP 재처리: DB 값 = DLT send span, 재처리 span 부모 = 관리자 SERVER span, 재발행·재소비 전파, 재-DLT 사슬, NULL·잘못된 값 행, (slot) 발행 실패 503·PENDING, 403·404·409 |
+| `DeadLetterTraceParentSchemaTest` | 3 | 3 | 위 DB 변경 검증 |
+
+- 변이 확인: 저장 제거(Consumer에서 `null` 저장), Link 제거, scope 제거(`withSpan` 없음)를 각각 넣으면 두 서비스 모두 새 테스트가 실패한다.
+- 재소비 **성공** 경로(slot `HELD`, referral 예약 `HELD`)는 통합 테스트로 확인했다. 로컬 E2E에서는 재현하지 않았다: slot은 검증 실패(키 불일치·필드 누락·JSON 오류)만 DLT로 보내므로 같은 메시지를 다시 보내면 다시 실패하며, 업무 로직을 바꾸지 않는 범위에서는 성공 조건을 만들 수 없다.
+
+로컬 E2E(2026-12-21, 격리 Compose 프로젝트, 가상 데이터, Gateway 경유 실제 관리자 API):
+
+| 시나리오 | 결과 |
+|---|---|
+| 신규 DLT 저장 | DB `trace_parent` = Tempo의 `<topic>-dlt send` span (slot·referral 모두 일치) |
+| 관리자 재처리 Trace | `gateway http post` → `HTTP POST` → `http post /api/v1/{slot\|referral}-dead-letters/{deadLetterId}/reprocess` → `dead-letter reprocess`(Link) → `<topic> send` → `<topic> process` → (재실패 시) `<topic>-dlt send` → `<topic>-dlt process`. 루트는 Gateway, 관리자 Trace ID가 끝까지 유지됨 |
+| Span Link | Tempo 원본 JSON의 `links`에 원본 traceId·DLT send spanId. 재처리 span 속성은 `dead_letter.original_topic` 하나 |
+| TraceQL | `{ link:traceID = "<원본>" }`, `{ link:spanID = "<DLT send span>" }` 각각 재처리 Trace 1건. `{ name = "dead-letter reprocess" && link:traceID != nil }` = Link 있는 재처리만 |
+| 재-DLT 사슬 | 재처리 1 → 재실패 → 새 DLT 행 `trace_parent` = 재처리 1 Trace의 DLT send span → 재처리 2의 Link = 재처리 1 Trace (slot·referral) |
+| 기존 NULL 행 | Link 없이 정상 재처리, 재발행·재소비 전파 정상 |
+| 원본이 Tempo에 없는 경우 | 72시간이 지나 삭제된 원본, sampled=false로 수집되지 않은 원본(flags `00`) 모두 저장값으로 Link가 만들어짐. Link 대상 Trace만 열리지 않음 |
+| REQUESTER·토큰 없음 | Gateway에서 403·401, 행은 PENDING 유지 |
+| 정상 예약 Saga | `CONFIRMED`, span 21개, 4개 서비스, 루트 1개 |
+| 민감 정보 | 수집한 Trace JSON 14건에서 환자 표식·예외 메시지·payload·Authorization·관리자 ID·`traceparent` 문자열 0건, 쿼리스트링 점검 TraceQL 0건 |
+| DB 적용·롤백 | 이전 버전 앱 실행 중 수동 SQL 2회 적용(2회차 skip) → 신규 앱 기동(추가 ALTER 없음) → 이전 이미지로 되돌림: 새 DLT 저장(`trace_parent` NULL)과 `trace_parent`가 있는 행의 재처리 모두 정상, 컬럼 유지 |
+
+참고(관찰): Tempo `/api/v2/traces/{id}`는 없는 Trace에도 HTTP 200과 빈 `{"trace":{}}`를 돌려준다. 원본 존재 여부는 상태 코드가 아니라 span 수로 판단한다. Tempo 원본 JSON의 Link에는 trace flags(sampled)가 나오지 않는다.
 
 ## 6. 민감 정보 보호
 
@@ -380,6 +590,8 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 
 최종 회귀 시점에 같은 조건으로 다시 측정한 결과도 132건, 162 span으로 재현되었습니다.
 
+장애 후속 처리 작업 span(§4.2)은 점유한 작업이 있을 때만 생기므로 위 유휴 측정값은 바뀌지 않습니다(로컬 E2E 유휴 65초 동안 작업 span 0개).
+
 > **측정하지 않은 항목:** CPU·메모리 사용량, Tempo 저장 용량, API 응답 시간의 변화는 측정하지 않았습니다. Trace 수가 줄어든 만큼 저장·전송량이 줄 것으로 **추정**되지만, 성과 수치로 제시하지 않습니다.
 
 ## 8. 검증 결과
@@ -395,6 +607,16 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 | referral-service | 1,200개 통과 | 위와 같음 |
 | **합계** | **1,683개, 실패 0** | 건너뜀 1개는 `MEASURE=true`일 때만 실행하는 기존 측정 테스트 |
 
+DLT 재처리 Trace 연결(§5.1) 이후 slot·referral 전체 테스트를 다시 실행한 결과(2026-12-17, 두 서비스만 실행):
+
+| 서비스 | 전체 | 통과 | 건너뜀 | 실패 |
+|---|---|---|---|---|
+| slot-service | 409 | 408 | 1 | 0 |
+| referral-service | 1,269 | 1,269 | 0 | 0 |
+| **합계** | **1,678** | **1,677** | **1** | **0** |
+
+장애 후속 처리 Trace 연결(§4.2) 이후 referral 전체 테스트: 1,340개 통과, 실패 0(2026-12-21, referral만 실행).
+
 ### 8.2 업무 시나리오 Trace(로컬, 가상 데이터)
 
 | 시나리오 | 업무 결과 | Trace |
@@ -407,6 +629,8 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 | 취소(보상) | 성공 | span 6개 |
 | 소비 실패 → DLT | DLT 테이블 저장 | 소비 ERROR → DLT send → DLT process, 하나의 Trace |
 | 환자명·연락처 검색 | 필터 정상(1건) | `http.uri`에 path만 남음 |
+| DLT 관리자 재처리(§5.1) | `REPROCESSED`, 재실패 시 새 DLT 행 | 관리자 Trace(Gateway 루트) 안에 `dead-letter reprocess` → 재발행 → 재소비, 최초 실패 DLT send span으로 Span Link |
+| 장애 후속 처리(§4.2) | 예약 `BLOCKED`, 의뢰 `NEEDS_RESCHEDULE`, 실패 시 1분 뒤 재시도 | 스케줄러 회차 Trace 안에 작업별 `incident task process`, 장애 등록 consumer span으로 Span Link |
 
 ### 8.3 운영 안정성
 
@@ -425,6 +649,7 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 - Grafana(`http://localhost:3000`) → **Explore** → 데이터소스 **Tempo** → `TraceQL` 탭
 - Trace ID로 바로 조회: 로그의 `[traceId-spanId]` 앞부분 32자리를 Explore의 `Trace ID` 검색에 입력
 - Tempo HTTP 포트(3200)는 호스트에 공개하지 않습니다. Grafana를 통해 조회합니다.
+- 서비스 관계 지도: Explore → Tempo → `Service Graph` 탭. 한계와 PromQL은 §10.4·§10.5를 봅니다.
 
 ### 9.2 자주 쓰는 TraceQL
 
@@ -453,6 +678,22 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 # Feign 네트워크 오류(연결 거부·타임아웃 등). HTTP 4xx·5xx 응답은 UNSET이라 span.http.status_code로 따로 본다 (§4.1)
 { kind = client && status = error && span.http.status_code = "CLIENT_ERROR" }
 
+# DLT 재처리(§5.1): 재처리 span 전체 / 최초 실패 Trace(traceId)를 Link한 재처리 찾기 / 특정 DLT send span을 Link한 재처리
+{ name = "dead-letter reprocess" }
+{ name = "dead-letter reprocess" && link:traceID != nil }
+{ link:traceID = "<최초 실패 traceId>" }
+{ link:spanID = "<DB trace_parent의 3번째 칸(span ID)>" }
+# 재발행에 실패한 재처리
+{ name = "dead-letter reprocess" && status = error }
+
+# 장애 후속 처리(§4.2): 작업 span 전체 / 특정 장애 등록 Trace를 Link한 처리(재시도 포함) / DB trace_parent의 span ID로 찾기
+{ name = "incident task process" }
+{ link:traceID = "<장애 등록 traceId>" }
+{ link:spanID = "<p_equipment_incidents.trace_parent의 3번째 칸>" }
+# 실패한 작업 / ERROR 상태 작업 (실패 종류는 span.incident.task.failure_kind 속성으로 구분)
+{ name = "incident task process" && span.incident.task.outcome = "FAILED" }
+{ name = "incident task process" && status = error }
+
 # [점검] URL 속성에 쿼리스트링이 남은 span (0건이어야 정상)
 { span.http.uri =~ ".*[?].*" || span.url.full =~ ".*[?].*" || span.http.target =~ ".*[?].*" }
 ```
@@ -463,8 +704,221 @@ Eureka 서버는 업무 경로에 없고 레지스트리 요청만 받으므로 
 2. Tempo에서 traceId로 전체 흐름을 열고, ERROR span과 가장 긴 span을 찾는다.
 3. Kafka 구간은 `send` → `process` 사이 간격으로 소비 지연을, `outbox publish` 시작 시각으로 Outbox 대기를 구분한다.
 4. 의뢰 상태가 기대와 다르면 `slot-results process` span의 하위 `outbox publish`가 있는지(다음 명령이 나갔는지) 확인한다.
+5. DLT 재처리 Trace는 `dead-letter reprocess` span의 Link로 최초 실패 Trace를 연다. 반대로 최초 실패에서 재처리를 찾을 때는 DB `trace_parent`의 traceId로 `{ link:traceID = "..." }`를 조회한다.
+6. 서비스 사이 호출 수·실패·지연의 변화는 Service Graph(§10)로 먼저 범위를 좁힐 수 있다. 단, 실패로 보이지 않는 오류가 많으므로(§10.4) 연결선이 정상이어도 Trace 검색을 생략하지 않는다.
+7. 장애 후 예약 상태가 바뀌지 않았으면 장애 등록 Trace ID로 `{ link:traceID = "..." }`를 조회해 작업 span들(재시도마다 1개)의 `incident.task.outcome`·`failure_kind`를 본다. 결과가 없으면 회차 span(`task incidentProcessingScheduler.processReadyTasks`)의 오류(T1 점유 실패)나 NOT_CLAIMED를 의심한다.
 
-## 10. 실행 환경별 설정
+## 10. Grafana Service Graph
+
+> **기준:** 2026-12-22, 로컬 격리 Compose 프로젝트(`itda-step5`, 새 볼륨, 가상 데이터)에서 실행 검증. Tempo 3.1.1 · Prometheus v3.15.1 · Grafana 13.2.4.
+> 공식 문서와 실제 동작이 다를 때는 **실제 실행 결과**를 따랐고, 소스로만 판단한 내용은 "(소스 분석)"으로 표시했습니다.
+
+**검증 범위 요약**
+
+| 구분 | 내용 |
+|---|---|
+| 실행으로 확인 | 연결선 생성과 호출 수(§10.3), 장애 유형별 표현(§10.4), PromQL·Grafana 데이터소스 API 질의 결과, 자원 사용량(§10.6, 로컬 조건), 시계열 상한 초과·Prometheus 150초 중단·Tempo 재시작 동작, Prometheus 볼륨 유지, 되돌리기·재적용(§10.7) |
+| Service Graph에 표현되지 않는 장애 | 업무 4xx·처리된 5xx, Feign 시간 초과, Eureka에서 빠진 대상 호출, 원래 발행 span이 없는 Kafka 소비 실패, 재시도 중 짝이 맞지 않은 시도, Span Link 관계(§10.4) |
+| **확인하지 않음** | **Grafana UI 화면**(Service Graph 렌더링·노드 표시. 브라우저 없이 데이터소스 설정과 같은 PromQL 결과만 API로 확인), **운영(EC2) 환경**(배포·트래픽·자원 모두), 150초보다 긴 Prometheus 중단, `openapi-*` route 가상 노드, `equipment-availability` 연결선 |
+
+### 10.1 무엇을 바꿨나
+
+Tempo가 받은 span으로 **서비스 간 호출 메트릭**을 직접 만들고(Metrics Generator의 `service-graphs` 프로세서), Prometheus에 원격 쓰기(remote write)로 보냅니다. Grafana Tempo 데이터소스는 이 메트릭으로 Service Graph(서비스 관계 지도)를 그립니다. 애플리케이션 코드, Collector, 경보 규칙, 대시보드, 샘플링은 바꾸지 않았습니다.
+
+```mermaid
+flowchart LR
+    APP[업무 서비스] -- OTLP --> COL[OTel Collector] --> TEMPO
+    subgraph TEMPO["Tempo 3.1.1 (-target=all, 단일 프로세스)"]
+        D[Distributor] --> ING[저장(기존)]
+        D --> MG["Metrics Generator<br/>service-graphs (신규)"]
+    end
+    MG -- "remote write<br/>/api/v1/write (신규)" --> PROM[(Prometheus)]
+    PROM -- "/actuator/prometheus 수집(기존)" --> APP
+    GF[Grafana] -- "Trace 조회(기존)" --> TEMPO
+    GF -- "Service Graph 질의(신규)<br/>serviceMap.datasourceUid=prometheus" --> PROM
+```
+
+| 파일 | 변경 | 이유 |
+|---|---|---|
+| `docker/tempo/tempo.yml` | `metrics_generator`(지연 구간, 가상 노드 속성, WAL 경로, remote write), `overrides.defaults.metrics_generator`(프로세서 `service-graphs`, 시계열 상한 3000) | 단일 프로세스에서는 `storage.path`가 있어야 생성기가 켜진다. 생성기는 Distributor에서 span을 직접 받는다(Kafka 등 추가 구성 요소 없음, 소스 분석) |
+| `docker-compose.yml` (prometheus) | `--web.enable-remote-write-receiver` 추가. `command`를 지정하면 이미지 기본 인자가 사라지므로 기본 인자 2개를 그대로 함께 적음 | Prometheus가 Tempo의 원격 쓰기를 받도록 한다 |
+| `docker-compose.yml` (tempo) | `hostname: tempo` | 생성기는 모든 시계열에 `__metrics_gen_instance=<호스트 이름>`을 붙인다. 기본 호스트 이름은 컨테이너 ID라 재생성할 때마다 시계열이 새로 생긴다 |
+| `docker/grafana/provisioning/datasources/datasource.yml` | Tempo 데이터소스에 `serviceMap.datasourceUid: prometheus` | Grafana가 Service Graph 메트릭을 읽을 Prometheus를 지정한다 |
+
+**주요 설정값**
+
+| 설정 | 값 | 근거 |
+|---|---|---|
+| `histogram_buckets` | 0.005 ~ 10초, 11구간 | 기본값(0.1초부터)은 ITDA 내부 호출(대부분 수~수십 ms)이 모두 첫 구간에 들어가 p95를 구할 수 없다 |
+| `max_active_series` | 3000 | 정상 상태 실측 174~203개, 이번 검증의 모든 장애 시나리오를 합쳐도 연결선 약 17개(×약 30개). 넘으면 §10.6처럼 동작 |
+| `peer_attributes` | Tempo 기본값 4개 + `spring.cloud.gateway.route.id` | 값을 지정하면 기본값을 **대체**하므로 기본값(Kafka·Redis 노드에 쓰임)을 그대로 함께 적었다. route id는 Gateway가 대상 서비스에 연결하지 못한 경우를 그리기 위해 추가(§10.4) |
+| `wait` / `max_items` | 기본값(10초 / 10000) | 짝 span을 기다리는 시간·대기 연결선 수 |
+| `send_exemplars` | false | Exemplar는 다음 단계에서 따로 다룬다 |
+| 수집 주기 / 오래된 시계열 제거 | 기본값(15초 / 15분) | 15분 동안 호출이 없는 연결선은 생성기에서 지워졌다가 다시 호출되면 새로 생긴다(실측) |
+
+### 10.2 생성되는 메트릭
+
+| 메트릭 | 설명 |
+|---|---|
+| `traces_service_graph_request_total` | 짝이 맞은 호출 수(client → server) |
+| `traces_service_graph_request_failed_total` | 그중 client 또는 server span이 **ERROR 상태**인 호출. 첫 실패가 생길 때 시계열이 만들어진다 |
+| `traces_service_graph_request_server_seconds_{bucket,sum,count}` | server(또는 consumer) span 기준 지연 |
+| `traces_service_graph_request_client_seconds_{bucket,sum,count}` | client(또는 producer) span 기준 지연 |
+
+- label은 `client`, `server`, `connection_type`, `le`, `__metrics_gen_instance`(값 `tempo`)뿐입니다. 상한 초과 시에만 `metric_overflow="true"`가 더해집니다.
+- `connection_type`: HTTP는 빈 값(Prometheus에서는 label이 없음), Kafka는 `messaging_system`, 상대 span 없이 만든 연결선은 `virtual_node`, DB·Redis는 `database`.
+- 연결선 1개당 약 29~31개 시계열(합계 1 + 실패 1 + 지연 히스토그램 server·client 각 14).
+- `traces_service_graph_unpaired_spans_total`은 **Tempo에는 없습니다**(Alloy·OTel connector 전용). 짝이 맞지 않아 버려진 span 수는 Tempo 자체 메트릭 `tempo_metrics_generator_processor_service_graphs_expired_edges{unmatched_span_kind}`에만 있고, 이 메트릭은 Prometheus가 수집하지 않습니다(Tempo 자체 수집은 이번 범위에서 제외, §12).
+
+**민감 정보·카디널리티 점검(실측):** 검증 후 Prometheus의 `traces_*` 전체 시계열 500개(오래된 것·상한 시험 포함)의 label 값은 서비스 이름 4개와 `user`, `Redis`, `Apache Kafka: <클러스터 ID>`, `connection_type` 3종, `le` 12개, `tempo`가 전부였습니다. UUID·traceId·환자명 표식·JWT 형태의 값은 0건입니다. 요청마다 달라지는 값은 label이 되지 않습니다.
+
+### 10.3 실제 서비스 관계
+
+로컬 E2E에서 만들어진 연결선입니다.
+
+| client → server | 연결 | 발생 경로 |
+|---|---|---|
+| user → gateway-service | virtual_node | 외부 요청(Gateway SERVER span이 루트) |
+| gateway-service → institution·referral·slot | HTTP | Gateway 라우팅 |
+| referral-service → institution-service | HTTP | 의뢰 생성 Feign 검증(협력 관계·장비 소속) |
+| referral-service → slot-service | HTTP | Feign 슬롯 조회, 예약 정합성 스케줄러(`/internal/slots/statuses`) |
+| slot-service → institution-service | HTTP | 장비 중단 등록 중 Feign 호출 |
+| referral-service → slot-service | messaging_system | `slot-commands`(Outbox → Kafka) |
+| slot-service → referral-service | messaging_system | `slot-results`, `equipment-events` |
+| slot-service → slot-service, referral-service → referral-service | messaging_system | **DLT 이동**(소비 실패 span → DLT send → DLT 소비) |
+| institution-service → Redis | database | institution 기동 시 Redis 연결 명령(HELLO·CLIENT). 이 외 Redis 명령 span은 이번 검증에서 보이지 않았다 |
+| `Apache Kafka: <클러스터 ID>` → slot-service | virtual_node | traceparent 헤더가 없는 메시지 소비 |
+
+`slot-service → institution-service`의 `equipment-availability`(Kafka) 연결은 이번 E2E에서 발생하지 않았습니다. 업무 흐름 외 연결(`user → referral/slot`)은 §10.4를 보세요.
+
+**HTTP와 Kafka의 표현 차이**
+
+- Kafka 연결선은 producer span(`send`)과 consumer span(`process`)이 부모-자식이면 생깁니다. Outbox를 거쳐도 `send` span이 Trace 문맥을 이어 주므로 연결됩니다.
+- Kafka 연결선의 server 지연은 **소비 처리 시간**이고, 메시지가 토픽에 머문 시간은 포함되지 않습니다(`enable_messaging_system_latency_histogram`은 켜지 않음).
+- **Grafana Service Graph 화면은 `client`, `server`로만 합산합니다**(Grafana Tempo 플러그인 소스). 같은 서비스 쌍의 HTTP와 Kafka 호출(예: referral → slot)은 화면에서 **하나의 연결선으로 합쳐집니다.** `connection_type`은 노드가 계측된 서비스인지 표시하는 데만 쓰입니다. 구분이 필요하면 아래 PromQL을 직접 씁니다.
+- Service Graph 아래의 span 이름별 표는 span-metrics 프로세서 메트릭을 쓰므로 비어 있습니다(이번 범위에서 제외).
+
+### 10.4 정확도의 한계 — Service Graph에 오류가 보이지 않는다고 정상으로 판단하면 안 된다
+
+Service Graph는 **짝이 맞은 부모-자식 span**과 **span의 ERROR 상태**만 셉니다. 아래는 로컬에서 직접 만든 결과입니다(★는 오류가 있는데 실패로 보이지 않는 경우).
+
+| 상황 | 업무 응답 | Service Graph에 남는 것 |
+|---|---|---|
+| 업무 예외 4xx(없는 기관 404), 인증 실패 401 | 404 / 401 | 정상 호출로만 집계 ★ (HTTP 4xx·5xx 응답은 span이 UNSET, §4.1) |
+| 처리된 5xx(의뢰 생성 중 institution 응답 없음) | 503 | `gateway → referral` 정상 집계 ★ |
+| Gateway 라우트 없음(`NoResourceFoundException`) | 404 | `user → gateway` **실패** (Gateway SERVER span이 ERROR) |
+| Gateway 응답 시간 초과(institution 일시 정지) | 504 | `gateway → institution` **실패** |
+| **Feign 읽기 시간 초과**(institution 12초 정지) | 503 | `referral → institution` **연결선 자체가 없음** ★. 늦게 끝난 server span이 대기 시간(10초)을 넘겨 client·server 모두 버려짐(expired CLIENT +1, SERVER +1) |
+| 대상 서비스 중지, Eureka에서 빠지기 전(연결 거부) | 500 | route id 추가 전: `user → gateway` 실패만 ★ / **추가 후: `gateway → institution-service`(virtual_node) 실패** |
+| 대상 서비스 중지, Eureka에서 빠진 뒤 | 503 | `user → gateway` 실패만 ★ (Gateway CLIENT span이 만들어지지 않음) |
+| referral Feign → 중지된 institution | 503 | 연결선 없음 ★ (Feign span에는 `peer.service` 같은 가상 노드 속성이 없음) |
+| Kafka 소비 실패 → DLT(원래 발행 span이 Tempo에 없음) | — | 소비 실패는 **보이지 않음** ★(expired CONSUMER), DLT 이동만 `slot → slot` 정상 연결선으로 보임 |
+| Kafka 소비 실패(실제 발행 span이 있음, DLT 재처리 후 재실패) | — | `slot → slot`(messaging) **실패** +1 |
+| traceparent 없는 메시지 소비 실패 | — | `Apache Kafka: <클러스터 ID> → slot-service`(virtual_node) **실패** |
+| Kafka 재시도(DB 일시 장애로 2회 시도 후 DLT) | — | 시도마다 별도 consumer span. 발행 span과 짝이 되는 것은 하나뿐이고 나머지는 버려진다(소스 분석, E2E에서는 원래 발행 span이 없어 2개 모두 expired) ★ |
+| DLT 재처리, 장애 후속 처리 | — | **Span Link는 반영되지 않는다.** 재처리는 `gateway → slot` + `slot → slot` 연결선으로만 보이고 최초 실패와의 관계는 없다. 장애 후속 처리 작업 span은 내부 span이라 연결선이 없다 |
+| DB 장애 중 Prometheus의 `/actuator/prometheus` 수집 실패 | — | `user → referral-service`, `user → slot-service`(virtual_node) **실패**. 오류가 난 루트 span은 수집 제외 대상에서 빠지므로(§7.3) 모니터링 요청이 사용자 요청처럼 보인다 |
+
+**운영 판단 기준**
+
+- Service Graph는 "어디와 어디가 얼마나 호출하는가"와 **span ERROR로 끝난 호출**을 보는 도구입니다. 업무 실패(4xx·처리된 5xx), Feign 시간 초과, 대상이 Eureka에서 빠진 뒤의 호출, Kafka 소비 실패의 상당수는 실패로 보이지 않습니다.
+- 장애 판단은 기존 경보(5xx 비율·Kafka 처리 실패·DLT 미처리·서비스 다운)와 Trace 검색(`{ status = error }`)을 우선합니다. Service Graph에서 연결선이 사라지거나 호출 수가 급감한 것도 장애 신호로 봅니다.
+- 다중 소비 그룹: 같은 메시지를 여러 소비 그룹이 받으면 발행 span 하나에 consumer span이 여러 개 생기고 그중 하나만 짝이 됩니다(소스 분석). 현재 ITDA는 토픽마다 소비 그룹이 1개라 해당하지 않습니다.
+- `openapi-*` route는 대상 서비스와 이름이 달라(예: `openapi-institution`) 연결 실패 시 별도 가상 노드로 보입니다(설정 분석). 이번 E2E에서는 해당 API가 ADMIN 토큰에도 403이라 재현하지 못했습니다.
+
+### 10.5 자주 쓰는 PromQL
+
+```text
+# 연결선별 호출 수(최근 1시간). HTTP·Kafka를 나눠 보려면 connection_type까지 묶는다
+sum by (client, server, connection_type) (increase(traces_service_graph_request_total[1h]))
+
+# 연결선별 실패 수(span ERROR 기준, §10.4의 한계 확인)
+sum by (client, server, connection_type) (increase(traces_service_graph_request_failed_total[1h]))
+
+# 연결선별 server 지연 p95
+histogram_quantile(0.95, sum by (client, server, le) (rate(traces_service_graph_request_server_seconds_bucket[5m])))
+
+# 대상에 연결하지 못한 Gateway 호출(route id 가상 노드)
+sum by (server) (increase(traces_service_graph_request_failed_total{client="gateway-service", connection_type="virtual_node"}[1h]))
+
+# [점검] 시계열 상한 초과 여부(값이 있으면 상한 도달, §10.6)
+count(traces_service_graph_request_total{metric_overflow="true"})
+
+# [점검] 생성기 시계열 수
+count({__name__=~"traces_service_graph_.*"})
+```
+
+### 10.6 자원 사용량과 상한(로컬 실측)
+
+**측정 조건:** Apple Silicon 로컬 Docker, 격리 Compose 프로젝트(새 볼륨), 앱 이미지 동일. 같은 절차(안정화 60초 → 유휴 300초 → 부하 300초: 2초마다 Gateway 조회, 30초마다 예약 Saga, 각 150건·10건)로 변경 전후를 비교했고 `docker stats`는 8초 간격입니다. 1회 측정이며 운영 트래픽·하드웨어와 다르므로 운영 수치로 쓰지 않습니다. Prometheus 메모리는 변경 후 측정 직전에 컨테이너가 재생성되어 `docker stats` 값은 비교하지 않고 프로세스 RSS로 비교했습니다.
+
+| 항목 | 변경 전 | 변경 후 |
+|---|---|---|
+| Tempo CPU 평균/최대(유휴) | 0.88% / 8.06% | 1.90% / 33.62% |
+| Tempo CPU 평균/최대(부하) | 0.95% / 12.46% | 1.63% / 27.04% |
+| Tempo 메모리 평균/최대(부하) | 245.2 / 267.0 MiB | 248.0 / 294.8 MiB (한도 512 MiB) |
+| Prometheus RSS | 124.8 MB | 122.3 MB(유휴) / 125.2 MB(부하) |
+| Prometheus head 시계열 | 6,032 | 6,238 (`traces_*` 168개) |
+| Tempo 생성기 WAL | — | 72 → 180 KB |
+| Gateway 조회 p50/p95 | 15.0 / 22.8 ms | 13.9 / 20.3 ms |
+| 예약 Saga p50/p95 | 47.6 / 75.8 ms | 46.8 / 71.4 ms |
+| 원격 쓰기 실패 | — | 0 (`prometheus_remote_storage_samples_failed_total`) |
+
+- Prometheus TSDB WAL은 시간에 따라 커지는 값이라(1.86 → 3.0~3.7 MB) 전후를 바로 비교할 수 없습니다. Gateway 조회·Saga 응답 시간이 변경 후 약간 낮게 나온 것은 **측정 편차이며 성능 개선으로 판단하지 않습니다**(Service Graph는 앱 요청 경로에 관여하지 않음). Tempo CPU 최대치는 15초마다의 수집·원격 쓰기 순간값입니다.
+- **시계열 상한 초과(상한 20으로 임시 실험):** 활성 시계열은 20에서 멈추고 `series_limited_total`이 늘며, Tempo 로그에 `reached max active series`(WARN)가 남습니다. 상한을 넘은 시계열은 버려지지 않고 **`metric_overflow="true"` 하나로 합쳐져**(client·server label 없음) 전송됩니다. Grafana에서는 이름 없는 노드로 보일 수 있습니다. 이미 만들어진 연결선은 계속 갱신됩니다.
+- **Prometheus 중단(150초, 부하 중):** 업무 요청과 Trace 수집은 정상. Tempo는 원격 쓰기를 재시도하며(`samples_retried_total` 증가, 실패 0) Prometheus 재기동 후 밀린 샘플을 모두 보냈습니다. Service Graph 메트릭은 중단 구간에도 샘플이 채워졌고(빈 구간 없음, out-of-order·too-old 거부 0), 수집(pull) 메트릭은 중단 구간이 비었습니다. **이 결과는 150초 중단 조건에 한정됩니다.** 더 긴 중단에서 Tempo가 얼마나 오래 보관·재전송하는지는 확인하지 않았습니다.
+- **Tempo 재시작:** 재시작 전 Trace는 모두 조회되었고 생성기도 다시 시작했습니다(`__metrics_gen_instance`는 계속 `tempo` 하나). 카운터는 0부터 다시 시작합니다(Tempo 메모리 안의 값이라 재시작·재생성마다 초기화). `increase()`·`rate()`는 값이 줄어든 것을 초기화로 처리하지만, 재시작 전후 값이 같거나 더 크면 초기화로 인식하지 못해 그 구간 호출 수가 적게 집계됩니다. 새 시계열의 시작값 0 샘플이 재시작 직후에는 전송되지 않아(Tempo 내장 Prometheus WAL watcher가 시작 시각 이전 타임스탬프를 건너뜀, `tsdb/wlog/watcher.go`) **재시작 직후 첫 수집 주기의 호출이 `increase()`에서 빠질 수 있습니다**(실측). 평소에 15분 넘게 쉬었다가 다시 생긴 연결선은 0 샘플이 정상으로 남았습니다.
+- Tempo 재시작 시 `failed to replay block. removing … meta.json` 경고는 이번 변경 전에도 나오던 것으로, 재시작 직전 Trace 손실은 없었습니다(직전 4분 Trace 44건 모두 조회).
+
+### 10.7 배포와 되돌리기
+
+**파일별 적용 방법**
+
+| 바뀐 파일 | 컨테이너 반영 | 비고 |
+|---|---|---|
+| `docker-compose.yml` prometheus `command` | `docker compose up -d`에서 **재생성** | 익명 볼륨 `/prometheus`는 재생성 때 그대로 다시 연결됨(볼륨 ID·과거 메트릭 질의 결과 동일, 실측) |
+| `docker-compose.yml` tempo `hostname` | `up -d`에서 **재생성** | Trace는 named volume `tempo-data`에 남음 |
+| `docker/tempo/tempo.yml` 내용 | 단일 파일 bind mount라 `up -d`만으로는 **반영되지 않음** | 이번에는 hostname 변경으로 재생성되어 함께 반영된다. 이후 이 파일만 바꿀 때는 `up -d --no-deps --force-recreate tempo` |
+| `datasource.yml` 내용 | `up -d`로 Grafana가 **재생성되지 않음** | `POST /api/admin/provisioning/datasources/reload`(관리자) 또는 `docker compose restart grafana`. 대시보드·경보는 영향 없음(실측) |
+
+현재 `scripts/deploy.sh`는 `docker/`·`docker-compose*.yml` 변경 시 앱 5개를 다시 빌드하고 `up -d --no-build`를 실행합니다. 따라서 이번 변경에서 Prometheus·Tempo는 재생성되지만 **Grafana 데이터소스는 반영되지 않습니다.** 스크립트는 이번 범위에서 고치지 않았습니다(§12 후속 개선).
+
+**배포 전 확인**
+
+```bash
+# Prometheus 익명 볼륨 이름 기록(재생성 뒤 같은지 비교)
+docker inspect itda-prometheus --format '{{json .Mounts}}'
+# Tempo 메모리(한도 512MiB)와 디스크 여유
+docker stats --no-stream itda-tempo itda-prometheus; df -h /
+# 설정 문법(Tempo는 알 수 없는 키가 있으면 실패)
+docker run --rm -v "$PWD/docker/tempo/tempo.yml:/etc/tempo.yml:ro" grafana/tempo:3.1.1 -config.file=/etc/tempo.yml -config.verify=true
+docker compose -f docker-compose.yml -f docker-compose.app.yml config --quiet
+```
+
+**안전한 적용 순서:** ① Prometheus 재생성(원격 쓰기 수신을 먼저 켬) → ② Tempo 재생성 → ③ Grafana 데이터소스 다시 읽기. Tempo가 먼저 뜨면 Prometheus가 수신을 켜기 전 잠깐의 원격 쓰기가 실패할 수 있습니다(업무·Trace에는 영향 없음). **`docker compose down`과 `-v`는 쓰지 않습니다.** `down` 뒤 `up`을 하면 Prometheus가 새 익명 볼륨으로 시작해 과거 메트릭이 보이지 않게 됩니다(Docker Compose 동작, 실행하지 않음).
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --no-deps prometheus
+docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --no-deps tempo
+curl -s -u admin:<비밀번호> -X POST http://127.0.0.1:3000/api/admin/provisioning/datasources/reload
+```
+
+**배포 후 확인**
+
+```bash
+# 같은 볼륨인지, 수신 옵션이 들어갔는지
+docker inspect itda-prometheus --format '{{json .Mounts}} {{.Args}}'
+# 생성기 시작("metrics-generator is not configured"가 없어야 함)
+docker logs itda-tempo 2>&1 | grep -E "module=metrics-generator|not configured"
+# 원격 쓰기 실패 0, 상한 초과 0 (Tempo 포트는 호스트에 열려 있지 않아 Prometheus 컨테이너에서 조회)
+docker exec itda-prometheus wget -qO- http://tempo:3200/metrics | grep -E "remote_storage_samples_failed_total|series_limited_total|registry_active_series\{"
+```
+
+그다음 Prometheus에서 `count(traces_service_graph_request_total)`이 0보다 큰지, Grafana 데이터소스 API의 Tempo `jsonData`에 `serviceMap`이 있는지, 경보 규칙 6개·대시보드 3개가 그대로인지, 5개 대상 `up=1`인지 확인합니다.
+
+**되돌리기(실측):** 세 파일을 이전 커밋으로 되돌리고 `up -d --no-build prometheus tempo` 후 Grafana 데이터소스를 다시 읽습니다. 로컬에서 실행한 결과 Prometheus는 같은 익명 볼륨으로 재생성되어 과거 메트릭이 그대로 조회됐고, Tempo 생성기는 꺼졌으며(`metrics-generator is not configured`), 원격 쓰기 수신은 404가 되었고, 데이터소스 `jsonData`는 `{}`로 돌아갔습니다. 예약 Saga와 Trace 수집은 정상이었습니다. 이미 저장된 `traces_*` 메트릭은 Prometheus 보관 기간(기본 15일)이 지나면 사라지고, Tempo 볼륨의 생성기 WAL(수백 KB)은 남아도 동작에 영향이 없습니다. 다시 적용하면 같은 diff로 복원됩니다(실측).
+
+## 11. 실행 환경별 설정
 
 | 환경변수 | 기본값(application.yml) | 로컬 IDE 실행 | Docker 실행(`docker-compose.app.yml`) |
 |---|---|---|---|
@@ -487,7 +941,7 @@ docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --no-deps -
 docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentelemetry-collector:0.166.0 validate --config=/c.yaml
 ```
 
-## 11. 검증하지 못한 항목과 후속 개선
+## 12. 검증하지 못한 항목과 후속 개선
 
 **검증하지 못한 항목**
 
@@ -495,20 +949,34 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - 도입 전후 CPU·메모리·API 응답 시간 비교
 - ~~Kafka 재시도(backoff) 시도별 span 구조~~ → Testcontainers 통합 테스트로 검증 (`SlotCommandRetryTracingIntegrationTest` 등, 시도마다 같은 부모의 형제 consumer span, DLT send는 마지막 시도의 자식)
 - Tempo 72시간 보관 후 실제 삭제
+- Grafana UI에서 Span Link를 눌러 연결된 Trace로 이동하는 화면 동작(§5.1). Grafana Tempo 데이터소스 프록시 API로 재처리 Trace(Link 포함)와 연결된 원본 Trace 조회까지만 확인했다
+- 로컬 E2E에서 slot·referral 재소비 성공 경로(§5.1, 통합 테스트로만 확인)
+- 운영 DB에 수동 SQL 적용(§4.2·§5.1, 로컬 격리 DB에서만 적용)
+- 장애 후속 처리(§4.2)의 Grafana UI Link 이동 화면, 72시간이 지나 삭제된 장애 Trace로의 Link(E2E 미검증), sampled=false 장애 문맥의 실제 E2E(단위 테스트로만 확인), 여러 referral 인스턴스가 동시에 같은 회차를 점유하는 경쟁의 E2E(통합 테스트로만 확인)
+- `SlotResultRetryTracingIntegrationTest`(Kafka 재시도 추적, §4.2 이전부터 있던 테스트) 간헐 실패: §4.2 작업 중 기존 테스트 묶음 실행에서 1번, 재시도 시도 수가 기대값 4 대신 5로 실패했다. 같은 테스트 단독 2회와 referral 전체 실행(1,340개)에서는 통과했다. **원인은 확정하지 못했고** 테스트는 수정하지 않았다. 후속으로 재현 조건(병렬 실행·Kafka 컨테이너 공유·타이밍)을 검토한다
 - 운영 샘플링 비율
+- Service Graph(§10): Grafana 화면 렌더링(Grafana API로 데이터소스 설정과 같은 PromQL 결과까지만 확인), `openapi-*` route 가상 노드(로컬에서 403), `equipment-availability` Kafka 연결선(이번 E2E에서 미발생), 실제 발행 span이 있는 Kafka 재시도의 짝 맞춤(소스 분석), 긴 Prometheus 중단 시 원격 쓰기 보존 한도, 운영 트래픽에서의 자원 사용량, `down` 뒤 `up` 시 Prometheus 익명 볼륨 교체(Compose 동작, 실행하지 않음)
 
 **발견한 제약(이번 범위에서 수정하지 않음)**
 
 - ~~feign-micrometer 13.6.1의 `MicrometerObservationCapability`는 `FeignException`만 잡아 `IOException`이면 Feign CLIENT span이 남지 않는다~~ → slot·referral에서 Feign 13.13으로 고정해 해결(§4.1). HTTP 4xx·5xx span 상태(`UNSET`)와 디코더 단계 `IOException`은 그대로다.
-- 장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다(스케줄러가 새 루트를 연다).
+- ~~장애 후속 처리 스케줄러 Trace는 원래 장애 등록 Trace와 연결되지 않는다~~ → 작업 span의 Span Link로 연결(§4.2). 회차 span은 여전히 새 루트이고, T1 점유 실패·NOT_CLAIMED는 작업 span이 없다.
+- 장애 후속 처리 작업의 `last_error`(DB)와 실패 로그에는 업무 예외 메시지가 그대로 남는다. Trace에는 넣지 않았다(§4.2).
+- 기존 HTTP SERVER span의 `http.url`에 경로 변수(장비·슬롯 ID 등)가 남는다(§4.2 E2E 점검 중 확인한 기존 동작, 작업 span에는 없음).
 - 남은 유휴 Trace의 약 76%는 장비 중단 수명주기 tick이다(업무 스케줄러라 유지).
 
 - Kafka 예외 정보 보호(§6.5)는 Trace와 DLT 헤더까지다. 로그(Spring Kafka 오류 처리 로그의 예외 스택, `LoggingProducerListener`의 전송 실패 key·payload)는 별도로 점검한다.
 - Trace에서 업무 오류 종류(ErrorCode)는 보이지 않는다(§6.5). 필요하면 고정 값만 쓰는 span 속성 계측을 따로 검토한다.
+- 관리자 API의 HTTP span(`http.url`·`http.uri`)에는 경로 변수(deadLetterId 등)가 그대로 남는다. 다른 API의 경로 변수와 같은 기존 정책이며, 재처리 span에는 넣지 않았다.
+- 재처리 span이 끝난 뒤 DB 커밋이 실패하면 메시지는 재발행됐는데 행은 PENDING으로 남을 수 있다(기존 동작, §5.1).
+- Service Graph는 span ERROR와 짝이 맞은 부모-자식 span만 센다. 업무 4xx·처리된 5xx, Feign 시간 초과, Eureka에서 빠진 대상 호출, Kafka 소비 실패 다수는 실패로 보이지 않고, Span Link는 반영되지 않는다(§10.4).
+- Grafana Service Graph 화면은 같은 서비스 쌍의 HTTP·Kafka 연결선을 하나로 합친다(§10.3). Tempo 재시작 직후 첫 수집 주기의 호출은 `increase()`에서 빠질 수 있다(§10.6).
 
-**후속 개선 후보:** 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 Trace 연결(`p_incident_referrals` 스키마 변경 필요), DLT 재처리 시 원래 Trace 연결, Prometheus Exemplar·Tempo Service Graph, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
+**후속 개선 후보:** `SlotResultRetryTracingIntegrationTest` 간헐 실패 원인 검토, 로그 전반의 민감 정보 점검(`LoggingProducerListener` 포함), 장애 후속 처리 작업별 생성 문맥 저장(나중에 확정된 예약의 SlotBooked Trace 연결, §4.2), NOT_CLAIMED 관측, 장애 후속 처리 전용 메트릭, 최대 재시도·영구 실패 정책, `last_error`·로그 민감 정보 점검, Prometheus Exemplar, Loki·Alloy 로그 연동, Feign 디코더 단계 `IOException`의 오류 기록과 HTTP 응답 상태(4xx·5xx)의 span 상태 반영 검토, Spring Cloud BOM이 Feign 13.13 이상을 관리하면 버전 고정 제거(§4.1), JDK `HttpURLConnection`의 연결 끊김 시 내부 재전송(POST 포함) 영향 점검, 수명주기 tick 최적화, 서비스 메모리 한도 조정, OpenAPI 문서 불일치 수정.
 
-## 12. 참고 자료
+**Service Graph(§10) 후속 개선 후보:** 배포 스크립트가 Tempo·Grafana 설정 파일 변경을 반영하도록 개선(현재는 bind mount 내용 변경 시 재생성·데이터소스 재적재가 되지 않음), Prometheus 데이터를 named volume으로 전환(익명 볼륨은 `down` 뒤 새 볼륨으로 바뀜), Tempo 자체 메트릭 수집(`expired_edges`·원격 쓰기 실패·상한 초과 관측. 단, 기존 `서비스 다운` 경보가 모든 `up`을 대상으로 하므로 경보 범위를 함께 검토), 상한 초과(`metric_overflow`) 경보, span-metrics 프로세서, Feign CLIENT span의 가상 노드 속성(`peer.service`) 보완, Tempo 메모리 한도 재평가(운영 트래픽 측정 후).
+
+## 13. 참고 자료
 
 - [Spring Boot — Tracing](https://docs.spring.io/spring-boot/reference/actuator/tracing.html)
 - [Micrometer Tracing](https://docs.micrometer.io/tracing/reference/)
@@ -517,4 +985,7 @@ docker run --rm -v "$PWD/docker/otel/otel-collector.yml:/c.yaml:ro" otel/opentel
 - [OpenTelemetry Collector — Transform processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/transformprocessor)
 - [OTTL Functions](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/pkg/ottl/ottlfuncs)
 - [Grafana Tempo — TraceQL](https://grafana.com/docs/tempo/latest/traceql/)
+- [Grafana Tempo — Service graphs](https://grafana.com/docs/tempo/latest/metrics-from-traces/service_graphs/)
+- [Grafana Tempo — Metrics-generator 설정](https://grafana.com/docs/tempo/latest/configuration/#metrics-generator)
+- [Prometheus — 명령행 옵션(`--web.enable-remote-write-receiver`)](https://prometheus.io/docs/prometheus/latest/command-line/prometheus/)
 - [W3C Trace Context](https://www.w3.org/TR/trace-context/)

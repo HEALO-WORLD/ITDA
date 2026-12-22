@@ -11,6 +11,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -103,6 +104,23 @@ public interface IncidentReferralRepository extends JpaRepository<IncidentReferr
             @Param("failed") IncidentProcessingStatus failed,
             @Param("processing") IncidentProcessingStatus processing,
             Pageable pageable
+    );
+
+
+    // 작업이 속한 장애의 trace_parent 일괄 조회 (관측 전용: 작업 span의 Span Link 대상)
+    // - 스케줄러가 비어 있지 않은 배치마다 1번만 호출한다 (작업별 조회 없음)
+    // - 읽기 전용 트랜잭션으로 업무 트랜잭션(선점·처리·실패 기록)과 분리한다. 잠금을 잡지 않는다
+    // - trace_parent가 NULL인 장애(기존 행·trace 없이 등록)의 작업은 결과에 없다
+    @Transactional(readOnly = true)
+    @Query("""
+            SELECT ir.id AS taskId, i.traceParent AS traceParent
+            FROM IncidentReferral ir
+            JOIN ir.incident i
+            WHERE ir.id IN :taskIds
+              AND i.traceParent IS NOT NULL
+            """)
+    List<IncidentTaskTraceParent> findIncidentTraceParents(
+            @Param("taskIds") Collection<UUID> taskIds
     );
 
 

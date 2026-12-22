@@ -62,7 +62,8 @@ public class DeadLetterConsumer {
         save(DeadLetterEvent.create(topic, originalPartition, originalOffset,
                 record.key(), stringHeader(record, "eventId"), stringHeader(record, "eventType"), record.value(),
                 stringHeader(record, KafkaHeaders.DLT_EXCEPTION_CAUSE_FQCN),
-                stringHeader(record, KafkaConfig.FAILURE_SUMMARY_HEADER)));
+                stringHeader(record, KafkaConfig.FAILURE_SUMMARY_HEADER),
+                DeadLetterTraceParent.fromHeaders(record.headers())));
         savedCounter(topic).increment();
     }
 

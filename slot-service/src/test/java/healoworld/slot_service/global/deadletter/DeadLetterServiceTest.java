@@ -16,7 +16,10 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
+import io.micrometer.tracing.Tracer;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
@@ -56,6 +59,11 @@ class DeadLetterServiceTest {
 
     @Mock
     private DeadLetterEventRepository deadLetterEventRepository;
+
+    // Tracer 빈이 없는 환경과 같다: 재처리 span 없이 기존 재발행만 실행한다 (span·Link는 DeadLetterReprocessTracingTest에서 확인)
+    @Spy
+    private DeadLetterReprocessTracing reprocessTracing =
+            new DeadLetterReprocessTracing(new StaticListableBeanFactory().getBeanProvider(Tracer.class));
 
     @InjectMocks
     private DeadLetterService deadLetterService;
@@ -285,7 +293,7 @@ class DeadLetterServiceTest {
 
     private DeadLetterEvent pendingEvent(String eventId, String eventType) {
         return DeadLetterEvent.create(ORIGINAL_TOPIC, 2, 100L, KEY, eventId, eventType, PAYLOAD,
-                "java.lang.IllegalArgumentException", "IllegalArgumentException");
+                "java.lang.IllegalArgumentException", "IllegalArgumentException", null);
     }
 
     private DeadLetterEvent givenLocked(DeadLetterEvent event) {

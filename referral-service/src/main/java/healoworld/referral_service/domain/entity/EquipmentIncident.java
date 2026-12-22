@@ -1,6 +1,8 @@
 package healoworld.referral_service.domain.entity;
 
 import healoworld.referral_service.domain.enums.EquipmentIncidentStatus;
+import healoworld.referral_service.global.tracing.EquipmentIncidentTraceListener;
+import healoworld.referral_service.global.tracing.TraceParent;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EntityListeners;
@@ -30,7 +32,7 @@ import java.util.UUID;
 @Table(name = "p_equipment_incidents",
         uniqueConstraints = @UniqueConstraint(name = "uk_equipment_incidents_source_event_id",
                 columnNames = "source_event_id"))
-@EntityListeners(AuditingEntityListener.class)
+@EntityListeners({AuditingEntityListener.class, EquipmentIncidentTraceListener.class})
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class EquipmentIncident {
 
@@ -78,6 +80,11 @@ public class EquipmentIncident {
     @Column(length = 500)
     private String lastError;
 
+    // 장애를 처음 저장한 span의 W3C traceparent (관측 전용). 후속 처리 작업 span이 Span Link로 가리킨다
+    // INSERT 때만 기록하고 바꾸지 않는다. 기존 행·trace가 없던 등록은 NULL (EquipmentIncidentTraceListener)
+    @Column(name = "trace_parent", length = TraceParent.LENGTH, updatable = false)
+    private String traceParent;
+
     @CreatedDate
     @ColumnDefault("CURRENT_TIMESTAMP")
     @Column(nullable = false, updatable = false)
@@ -100,6 +107,13 @@ public class EquipmentIncident {
         incident.endAt = endAt;
         incident.status = EquipmentIncidentStatus.OCCURRED;
         return incident;
+    }
+
+    // 저장 전(@PrePersist)에 한 번만 기록한다. 이미 값이 있거나 형식이 틀리면 무시한다 (관측 정보라 예외를 던지지 않는다)
+    public void recordTraceParent(String traceParent) {
+        if (this.traceParent == null) {
+            this.traceParent = TraceParent.validOrNull(traceParent);
+        }
     }
 
     // 같은 원본 이벤트가 다시 전달된 것인지 확인한다 (장비·기관·발생 시각·영향 구간이 모두 같아야 같은 장애)

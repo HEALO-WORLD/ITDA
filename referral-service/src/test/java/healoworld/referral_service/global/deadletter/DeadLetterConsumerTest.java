@@ -25,6 +25,7 @@ import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.times;
 
 @ExtendWith(MockitoExtension.class)
 class DeadLetterConsumerTest {
@@ -85,6 +86,50 @@ class DeadLetterConsumerTest {
         assertThat(saved.getEventType()).isNull();
         assertThat(saved.getExceptionClass()).isNull();
         assertThat(saved.getFailureSummary()).isNull();
+    }
+
+    // ── 최초 장애 trace context (재처리 Span Link용) ──
+
+    @Test
+    @DisplayName("DLT 레코드의 traceparent(DLT 발행 span)가 1개이고 유효하면 그대로 저장한다 (샘플링 안 된 flags 00도 저장)")
+    void savesValidTraceParent() {
+        String sampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        String unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+
+        RecordHeaders first = originalLocationHeaders();
+        addString(first, "traceparent", sampled);
+        deadLetterConsumer.consume(dltRecord(first));
+        RecordHeaders second = originalLocationHeaders();
+        addString(second, "traceparent", unsampled);
+        deadLetterConsumer.consume(dltRecord(second));
+
+        ArgumentCaptor<DeadLetterEvent> captor = ArgumentCaptor.forClass(DeadLetterEvent.class);
+        verify(deadLetterEventRepository, times(2)).save(captor.capture());
+        assertThat(captor.getAllValues()).extracting(DeadLetterEvent::getTraceParent).containsExactly(sampled, unsampled);
+    }
+
+    @Test
+    @DisplayName("traceparent가 없거나 2개 이상이거나 형식이 틀려도 DLT 저장은 그대로 하고 trace_parent만 null이다")
+    void savesWithoutTraceParentWhenMissingAmbiguousOrInvalid() {
+        RecordHeaders missing = originalLocationHeaders();
+        RecordHeaders duplicated = originalLocationHeaders();
+        addString(duplicated, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        addString(duplicated, "traceparent", "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01");
+        RecordHeaders invalid = originalLocationHeaders();
+        addString(invalid, "traceparent", "00-00000000000000000000000000000000-00f067aa0ba902b7-01");
+
+        deadLetterConsumer.consume(dltRecord(missing));
+        deadLetterConsumer.consume(dltRecord(duplicated));
+        deadLetterConsumer.consume(dltRecord(invalid));
+
+        ArgumentCaptor<DeadLetterEvent> captor = ArgumentCaptor.forClass(DeadLetterEvent.class);
+        verify(deadLetterEventRepository, times(3)).save(captor.capture());
+        assertThat(captor.getAllValues()).allSatisfy(saved -> {
+            assertThat(saved.getTraceParent()).isNull();
+            assertThat(saved.getOriginalTopic()).isEqualTo(ORIGINAL_TOPIC);
+            assertThat(saved.getDeadLetterStatus()).isEqualTo(DeadLetterStatus.PENDING);
+        });
+        assertThat(savedCount(ORIGINAL_TOPIC)).isEqualTo(3.0);
     }
 
     @Test
