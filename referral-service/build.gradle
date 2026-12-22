@@ -79,4 +79,14 @@ dependencyManagement {
 	imports {
 		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
 	}
+	// Feign 13.13 opens the observation scope and records network errors.
+	dependencies {
+		dependencySet(group: 'io.github.openfeign', version: '13.13') {
+			entry 'feign-core'
+			entry 'feign-micrometer'
+			entry 'feign-slf4j'
+			entry 'feign-form'
+			entry 'feign-form-spring'
+		}
+	}
 }
