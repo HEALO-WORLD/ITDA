@@ -125,6 +125,13 @@ management:
         "[reservation.reconciliation.run]": true     # 정합성 점검 회차 전체 소요 시간
         "[reservation.reconciliation.phase]": true   # 정합성 점검 단계별 소요 시간
 
+circuit-breaker:
+  sliding-window-size: ${CB_SLIDING_WINDOW_SIZE:20}
+  minimum-number-of-calls: ${CB_MINIMUM_NUMBER_OF_CALLS:10}
+  failure-rate-threshold: ${CB_FAILURE_RATE_THRESHOLD:50}
+  wait-duration-in-open-state: ${CB_WAIT_DURATION_IN_OPEN_STATE:10s}
+  permitted-number-of-calls-in-half-open-state: ${CB_HALF_OPEN_CALLS:3}
+
 # 공통 로그 설정 (모든 서비스 동일, 서비스별 상세 레벨은 아래에 추가)
 logging:
   include-application-name: true   # 로그에 [서비스명] 출력

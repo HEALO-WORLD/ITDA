@@ -1,6 +1,7 @@
 package healoworld.referral_service.application.service;
 
 import feign.FeignException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import healoworld.referral_service.domain.entity.Referral;
 import healoworld.referral_service.domain.entity.Reservation;
 import healoworld.referral_service.domain.enums.ExaminationStatus;
@@ -164,7 +165,7 @@ public class ReferralService {
     private boolean isActivePartnership(UUID requesterId, UUID examInstitutionId) {
         try {
             return institutionClient.check(requesterId, examInstitutionId).active();
-        } catch (FeignException e) {
+        } catch (FeignException | CallNotPermittedException e) {
             log.warn("협력 관계 확인 실패. requester={}, exam={}", requesterId, examInstitutionId, e);
             throw new BaseException(ErrorCode.INSTITUTION_SERVICE_UNAVAILABLE);
         }
@@ -179,7 +180,7 @@ public class ReferralService {
         } catch (FeignException.NotFound e) {
             log.info("장비 없음. equipment={}, exam={}", equipmentId, examInstitutionId);
             throw new BaseException(ErrorCode.EQUIPMENT_NOT_IN_EXAM_INSTITUTION);
-        } catch (FeignException e) {
+        } catch (FeignException | CallNotPermittedException e) {
             log.warn("장비 소유 확인 실패. equipment={}, exam={}", equipmentId, examInstitutionId, e);
             throw new BaseException(ErrorCode.INSTITUTION_SERVICE_UNAVAILABLE);
         }
@@ -192,7 +193,7 @@ public class ReferralService {
         } catch (FeignException.NotFound e) {
             log.info("슬롯 없음. slot={}", request.getSlotId());
             throw new BaseException(ErrorCode.SLOT_MISMATCH);
-        } catch (FeignException e) {
+        } catch (FeignException | CallNotPermittedException e) {
             log.warn("슬롯 정보 확인 실패. slot={}", request.getSlotId(), e);
             throw new BaseException(ErrorCode.SLOT_SERVICE_UNAVAILABLE);
         }
